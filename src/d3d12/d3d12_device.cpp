@@ -34,8 +34,61 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
 
 HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
 
-class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+/**
+ * \brief Drops the SamplerFeedbackMipRegion from a resource description.
+ *
+ * The backend has no sampler feedback support, so everything below
+ * ID3D12Device8 keeps taking a plain D3D12_RESOURCE_DESC.
+ */
+static D3D12_RESOURCE_DESC
+ConvertResourceDesc1(const D3D12_RESOURCE_DESC1 &Desc1) {
+  D3D12_RESOURCE_DESC Desc = {};
+  Desc.Dimension = Desc1.Dimension;
+  Desc.Alignment = Desc1.Alignment;
+  Desc.Width = Desc1.Width;
+  Desc.Height = Desc1.Height;
+  Desc.DepthOrArraySize = Desc1.DepthOrArraySize;
+  Desc.MipLevels = Desc1.MipLevels;
+  Desc.Format = Desc1.Format;
+  Desc.SampleDesc = Desc1.SampleDesc;
+  Desc.Layout = Desc1.Layout;
+  return Desc;
+}
 
+/**
+ * \brief Best effort D3D12_BARRIER_LAYOUT to legacy resource state mapping.
+ *
+ * Enhanced barriers are reported as unsupported, so this only has to cover
+ * the layouts an application may still pass at resource creation, where
+ * COMMON is always a legal (promoting) state.
+ */
+static D3D12_RESOURCE_STATES
+LayoutToResourceState(D3D12_BARRIER_LAYOUT Layout) {
+  switch (Layout) {
+  case D3D12_BARRIER_LAYOUT_COMMON:
+  case D3D12_BARRIER_LAYOUT_PRESENT:
+    return D3D12_RESOURCE_STATE_COMMON;
+  case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
+    return D3D12_RESOURCE_STATE_RENDER_TARGET;
+  case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+    return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+  case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
+    return D3D12_RESOURCE_STATE_DEPTH_READ;
+  case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
+    return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+  case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
+    return D3D12_RESOURCE_STATE_COPY_SOURCE;
+  case D3D12_BARRIER_LAYOUT_COPY_DEST:
+    return D3D12_RESOURCE_STATE_COPY_DEST;
+  default:
+    WARN("unsupported initial barrier layout ", (UINT)Layout, ", falling back to COMMON");
+    return D3D12_RESOURCE_STATE_COMMON;
+  }
+}
+
+class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   Com<IMTLDXGIAdapter> adapter_;
 
   bool advertise_numa_ = false;
@@ -107,7 +160,8 @@ public:
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
         riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
-        riid == __uuidof(ID3D12Device7)) {
+        riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
+        riid == __uuidof(ID3D12Device10)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -839,6 +893,126 @@ public:
   ) {
     return E_NOTIMPL;
   };
+
+  /* ---------- ID3D12Device8 ---------- */
+
+  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
+  GetResourceAllocationInfo2(
+      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT NumResourceDescs,
+      const D3D12_RESOURCE_DESC1 *pResourceDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1
+  ) {
+    if (!NumResourceDescs) {
+      *__ret = {};
+      return __ret;
+    }
+    if (NumResourceDescs > 1)
+      WARN("GetResourceAllocationInfo2: ", NumResourceDescs, " descriptors given, only the first is honoured");
+    if (pResourceAllocationInfo1)
+      *pResourceAllocationInfo1 = {};
+    auto desc = ConvertResourceDesc1(pResourceDescs[0]);
+    return GetResourceAllocationInfo(__ret, VisibleMask, 1, &desc);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateCommittedResource2(
+      const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
+      D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+      ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource, void **ppvResource
+  ) {
+    if (pProtectedSession)
+      WARN("CreateCommittedResource2: protected resources are not supported, ignoring the session");
+    auto desc = ConvertResourceDesc1(*pDesc);
+    return CreateCommittedResource(
+        pHeapProperties, HeapFlags, &desc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource
+    );
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreatePlacedResource1(
+      ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialState,
+      const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid, void **ppvResource
+  ) {
+    auto desc = ConvertResourceDesc1(*pDesc);
+    return CreatePlacedResource(pHeap, HeapOffset, &desc, InitialState, pOptimizedClearValue, riid, ppvResource);
+  }
+
+  void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(
+      ID3D12Resource *pTargetedResource, ID3D12Resource *pFeedbackResource, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor
+  ) {
+    WARN("CreateSamplerFeedbackUnorderedAccessView: sampler feedback is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE GetCopyableFootprints1(
+      const D3D12_RESOURCE_DESC1 *pResourceDesc, UINT FirstSubresource, UINT NumSubresources, UINT64 BaseOffset,
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows, UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes
+  ) {
+    auto desc = ConvertResourceDesc1(*pResourceDesc);
+    GetCopyableFootprints(
+        &desc, FirstSubresource, NumSubresources, BaseOffset, pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes
+    );
+  }
+
+  /* ---------- ID3D12Device9 ---------- */
+
+  HRESULT STDMETHODCALLTYPE
+  CreateShaderCacheSession(const D3D12_SHADER_CACHE_SESSION_DESC *pDesc, REFIID riid, void **ppvSession) {
+    // The only cache here is MTLBinaryArchive, which is managed internally.
+    WARN("CreateShaderCacheSession: shader cache sessions are not supported");
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAGS Kinds, D3D12_SHADER_CACHE_CONTROL_FLAGS Control) {
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID CreatorID, REFIID riid, void **ppCommandQueue) {
+    return CreateCommandQueue(pDesc, riid, ppCommandQueue);
+  }
+
+  /* ---------- ID3D12Device10 ---------- */
+
+  HRESULT STDMETHODCALLTYPE
+  CreateCommittedResource3(
+      const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
+      D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+      ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats,
+      REFIID riidResource, void **ppvResource
+  ) {
+    if (pProtectedSession)
+      WARN("CreateCommittedResource3: protected resources are not supported, ignoring the session");
+    if (NumCastableFormats)
+      WARN("CreateCommittedResource3: castable formats are not supported, ignoring");
+    auto desc = ConvertResourceDesc1(*pDesc);
+    return CreateCommittedResource(
+        pHeapProperties, HeapFlags, &desc, LayoutToResourceState(InitialLayout), pOptimizedClearValue, riidResource,
+        ppvResource
+    );
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreatePlacedResource2(
+      ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
+      const D3D12_CLEAR_VALUE *pOptimizedClearValue, UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats,
+      REFIID riid, void **ppvResource
+  ) {
+    if (NumCastableFormats)
+      WARN("CreatePlacedResource2: castable formats are not supported, ignoring");
+    auto desc = ConvertResourceDesc1(*pDesc);
+    return CreatePlacedResource(
+        pHeap, HeapOffset, &desc, LayoutToResourceState(InitialLayout), pOptimizedClearValue, riid, ppvResource
+    );
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateReservedResource2(
+      const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
+      const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession,
+      UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource
+  ) {
+    return E_NOTIMPL;
+  }
 
   HRESULT STDMETHODCALLTYPE
   CreateSharedHandle(

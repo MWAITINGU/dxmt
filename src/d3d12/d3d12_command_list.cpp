@@ -315,7 +315,9 @@ public:
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
         riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
-        riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4)) {
+        riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
+        riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) ||
+        riid == __uuidof(ID3D12GraphicsCommandList7)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -2184,6 +2186,33 @@ public:
   void STDMETHODCALLTYPE
   DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
     WARN("DispatchRays: raytracing is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  RSSetShadingRate(D3D12_SHADING_RATE BaseShadingRate, const D3D12_SHADING_RATE_COMBINER *pCombiners) {
+    // Variable rate shading has no Metal equivalent here; the device reports
+    // D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED.
+    if (BaseShadingRate != D3D12_SHADING_RATE_1X1)
+      WARN("RSSetShadingRate: variable rate shading is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  RSSetShadingRateImage(ID3D12Resource *pShadingRateImage) {
+    if (pShadingRateImage)
+      WARN("RSSetShadingRateImage: variable rate shading is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
+    // Reachable only if the application ignores the mesh shader tier query.
+    WARN("DispatchMesh: mesh shaders are not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  Barrier(UINT32 BarrierGroupNum, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    // Enhanced barriers are reported as unsupported; the legacy resource state
+    // transitions that the application issues separately remain authoritative.
+    WARN("Barrier: enhanced barriers are not supported, ignoring ", BarrierGroupNum, " group(s)");
   }
 };
 

@@ -389,13 +389,22 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
-      out->WaveOps = 0;
-      out->WaveLaneCountMin = 0;
-      out->WaveLaneCountMax = 0;
-      out->TotalLaneCount = 0;
+      // airconv already lowers all SM6.0 wave intrinsics onto air.simd_* /
+      // air.quad_shuffle* (see dxil_converter_base.cpp: EmitReadLaneAt,
+      // EmitQuadOp, CreateSIMDAllAny, CreateSIMDIsFirst, CreateSIMDBallot,
+      // CreateSIMDBroadcastFirst, CreateSIMDOp). Only aggregate the capability
+      // here instead of forcing every title onto the non-wave fallback path.
+      // 64-bit wave ops are explicitly rejected by the converter, hence
+      // Int64ShaderOps stays FALSE.
+      out->WaveOps = TRUE;
+      // Apple GPUs execute 32 threads per SIMD-group; the exact value is also
+      // queried at runtime by the shader (air: get_simdgroup_size).
+      out->WaveLaneCountMin = 32;
+      out->WaveLaneCountMax = 32;
+      out->TotalLaneCount = 1024;
       // If CheckFeatureSupport succeeds this value will always be true.
       out->ExpandedComputeResourceStates = TRUE;
-      out->Int64ShaderOps = TRUE;
+      out->Int64ShaderOps = FALSE;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS12: {

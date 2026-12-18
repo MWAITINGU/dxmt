@@ -23,6 +23,7 @@
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
 #include "dxmt_format.hpp"
+#include "ftl.hpp"
 #include "log/log.hpp"
 #include <map>
 #include "d3d10_1.h"
@@ -453,9 +454,94 @@ public:
         return S_OK;
       }
 
-      // TODO(d3d12): report correct support
-      out->Support1 = (D3D12_FORMAT_SUPPORT1)0xffffffff;
-      out->Support2 = (D3D12_FORMAT_SUPPORT2)0xffffffff;
+      MTL_DXGI_FORMAT_DESC metal_format;
+      if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), out->Format, metal_format))) {
+        // Metal has no equivalent pixel format at all, so nothing can be done
+        // with a resource in this format.
+        out->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
+        out->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+        return S_OK;
+      }
+
+      // Mirrors d3d11 CheckFormatSupport so that both frontends answer the same
+      // way, and only adds the bits D3D12 has on top of D3D11.
+      D3D12_FORMAT_SUPPORT1 support1 = D3D12_FORMAT_SUPPORT1_NONE;
+      D3D12_FORMAT_SUPPORT2 support2 = D3D12_FORMAT_SUPPORT2_NONE;
+
+      if (metal_format.PixelFormat) {
+        // Every graphics and compute kernel can read or sample a texture with
+        // any pixel format.
+        support1 |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+                    D3D12_FORMAT_SUPPORT1_SHADER_GATHER | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
+                    D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+                    D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE |
+                    D3D12_FORMAT_SUPPORT1_MIP | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT |
+                    D3D12_FORMAT_SUPPORT1_BACK_BUFFER_CAST;
+
+        if (!(metal_format.Flag &
+              (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)))
+          support1 |= D3D12_FORMAT_SUPPORT1_BUFFER;
+
+        if (metal_format.Flag & MTL_DXGI_FORMAT_BACKBUFFER)
+          support1 |= D3D12_FORMAT_SUPPORT1_DISPLAY;
+      }
+
+      if (metal_format.AttributeFormat)
+        support1 |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
+
+      if (metal_format.PixelFormat == WMTPixelFormatR32Uint || metal_format.PixelFormat == WMTPixelFormatR16Uint)
+        support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+
+      switch (out->Format) {
+      case DXGI_FORMAT_R32_FLOAT:
+      case DXGI_FORMAT_R32_UINT:
+      case DXGI_FORMAT_R32_SINT:
+      case DXGI_FORMAT_R32G32_FLOAT:
+      case DXGI_FORMAT_R32G32_UINT:
+      case DXGI_FORMAT_R32G32_SINT:
+      case DXGI_FORMAT_R32G32B32_FLOAT:
+      case DXGI_FORMAT_R32G32B32_UINT:
+      case DXGI_FORMAT_R32G32B32_SINT:
+      case DXGI_FORMAT_R32G32B32A32_FLOAT:
+      case DXGI_FORMAT_R32G32B32A32_UINT:
+      case DXGI_FORMAT_R32G32B32A32_SINT:
+        support1 |= D3D12_FORMAT_SUPPORT1_SO_BUFFER;
+        break;
+      default:
+        break;
+      }
+
+      auto capability = GetMTLPixelFormatCapability(metal_format.PixelFormat);
+
+      if (any_bit_set(capability & FormatCapability::Color))
+        support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+
+      if (any_bit_set(capability & FormatCapability::Blend))
+        support1 |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
+
+      if (any_bit_set(capability & FormatCapability::DepthStencil))
+        support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON |
+                    D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON;
+
+      if (any_bit_set(capability & FormatCapability::MSAA))
+        support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
+
+      if (any_bit_set(capability & FormatCapability::Resolve))
+        support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+
+      if (any_bit_set(capability & FormatCapability::Write)) {
+        support1 |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+        support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+      }
+
+      if (any_bit_set(capability & FormatCapability::Atomic))
+        support2 |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
+                    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
+                    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
+                    D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
+
+      out->Support1 = support1;
+      out->Support2 = support2;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS5: {

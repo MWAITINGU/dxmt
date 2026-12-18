@@ -82,6 +82,8 @@
 | `CreateReservedResource` / `CreateReservedResource2` | 明确失败 | `TiledResourcesTier` 报 0，按 D3D 约定在这里返回 `E_INVALIDARG`，让引擎走非 tiled 回退而不是给一张空页表 |
 | `Evict` | `S_OK` | 驻留（residency）只是提示，dxmt 的分配始终常驻；原来返回 `E_NOTIMPL` 会让引擎的预算裁剪循环直接中止 |
 | `EnqueueMakeResident` | 真实现 | 立即以 `FenceValue` 信号 `pFence`；不信号会让等待该 fence 的线程永久阻塞 |
+| `CreateLifetimeTracker` | 真实现 | 最小 `ID3D12LifetimeTracker`（`DestroyOwnedObject` 直接释放），引擎不会再因为 `E_NOTIMPL` 在初始化阶段中止 |
+| `CreateShaderCacheSession` | 真实现 | 冷缓存语义：`StoreValue` 接受后丢弃、`FindValue` 恒 miss；`ShaderCacheControl` 保持 `S_OK` |
 | `GetResourceAllocationInfo2` | 多 desc | 先把 `D3D12_RESOURCE_DESC1` 数组降为 `D3D12_RESOURCE_DESC`，再复用 `GetResourceAllocationInfo1` 的逐资源 offset/对齐累加，`pResourceAllocationInfo1` 逐项填充 |
 | `CheckFeatureSupport` 的 `default` | `E_INVALIDARG` | 原来返回 `E_NOTIMPL`，但规范里"未知特性值"就是 `E_INVALIDARG`；`E_NOTIMPL` 被部分引擎当作致命初始化错误 |
 | 新增 `OPTIONS17` | 两项均 FALSE | Metal 采样器只接受归一化坐标；写跟踪只有编码器边界 |

@@ -90,6 +90,91 @@ LayoutToResourceState(D3D12_BARRIER_LAYOUT Layout) {
   }
 }
 
+/**
+ * \brief Minimal ID3D12LifetimeTracker.
+ *
+ * Engines create a tracker so that objects with deferred destruction can be
+ * routed through a device-owned queue. Every dxmt object is released through
+ * its own ComObject reference count and the Metal objects it holds are
+ * released with it, so there is nothing extra to keep alive: the tracker only
+ * has to accept ownership and drop it. Returning E_NOTIMPL here aborted the
+ * initialisation of engines that create the tracker unconditionally.
+ */
+class MTLD3D12LifetimeTrackerImpl : public MTLD3D12DeviceChild<ID3D12LifetimeTracker> {
+public:
+  MTLD3D12LifetimeTrackerImpl(MTLD3D12Device *device) : MTLD3D12DeviceChild(device) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
+    if (!ppvObject)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ID3D12DeviceChild || riid == IID_ID3D12LifetimeTracker) {
+      *ppvObject = static_cast<ID3D12LifetimeTracker *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE DestroyOwnedObject(ID3D12DeviceChild *object) override {
+    if (object)
+      object->Release();
+    return S_OK;
+  }
+};
+
+/**
+ * \brief Minimal ID3D12ShaderCacheSession.
+ *
+ * The only shader cache dxmt owns is MTLBinaryArchive, which is keyed and
+ * populated internally and has no blob representation the application could
+ * persist. The session therefore behaves like a cold cache: StoreValue accepts
+ * and drops the blob, FindValue always misses. That is a legal cache state and
+ * keeps engines that pre-create a session on their fast path instead of
+ * disabling pipeline caching after E_NOTIMPL.
+ */
+class MTLD3D12ShaderCacheSessionImpl : public MTLD3D12DeviceChild<ID3D12ShaderCacheSession> {
+public:
+  MTLD3D12ShaderCacheSessionImpl(MTLD3D12Device *device, const D3D12_SHADER_CACHE_SESSION_DESC &desc) :
+      MTLD3D12DeviceChild(device),
+      desc_(desc) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
+    if (!ppvObject)
+      return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_ID3D12DeviceChild || riid == IID_ID3D12ShaderCacheSession) {
+      *ppvObject = static_cast<ID3D12ShaderCacheSession *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  FindValue(const void *key, UINT key_size, void *value, UINT *value_size) override {
+    if (value_size)
+      *value_size = 0;
+    return E_FAIL;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  StoreValue(const void *key, UINT key_size, const void *value, UINT value_size) override {
+    return S_OK;
+  }
+
+  void STDMETHODCALLTYPE SetDeleteOnDestroy() override {}
+
+  D3D12_SHADER_CACHE_SESSION_DESC *STDMETHODCALLTYPE
+  GetDesc(D3D12_SHADER_CACHE_SESSION_DESC *__ret) override {
+    *__ret = desc_;
+    return __ret;
+  }
+
+private:
+  D3D12_SHADER_CACHE_SESSION_DESC desc_;
+};
+
 class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   Com<IMTLDXGIAdapter> adapter_;
 
@@ -1130,9 +1215,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateShaderCacheSession(const D3D12_SHADER_CACHE_SESSION_DESC *pDesc, REFIID riid, void **ppvSession) {
-    // The only cache here is MTLBinaryArchive, which is managed internally.
-    WARN("CreateShaderCacheSession: shader cache sessions are not supported");
-    return E_NOTIMPL;
+    InitReturnPtr(ppvSession);
+    if (!pDesc)
+      return E_INVALIDARG;
+    auto session = Com(new MTLD3D12ShaderCacheSessionImpl(this, *pDesc));
+    return session->QueryInterface(riid, ppvSession);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1770,7 +1857,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateLifetimeTracker(ID3D12LifetimeOwner *pOwner, REFIID riid, void **ppTracker) {
-    return E_NOTIMPL;
+    InitReturnPtr(ppTracker);
+    // pOwner is only notified when a tracked state object changes lifetime
+    // state, which requires DXR state objects; accepting and dropping the
+    // callback is the same thing a driver without raytracing does.
+    auto tracker = Com(new MTLD3D12LifetimeTrackerImpl(this));
+    return tracker->QueryInterface(riid, ppTracker);
   }
 
   void STDMETHODCALLTYPE

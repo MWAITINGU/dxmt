@@ -18,6 +18,7 @@
 
 #include "d3d12.h"
 #include "com/com_pointer.hpp"
+#include "d3d12_debug.hpp"
 #include "d3d12_device.hpp"
 #include "dxgi_interfaces.h"
 #include "log/log.hpp"
@@ -74,7 +75,19 @@ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
 
 extern "C" HRESULT WINAPI
 D3D12GetDebugInterface(REFIID iid, void **debug) {
-  WARN("D3D12GetDebugInterface: Unknown interface query ", dxmt::str::format(iid));
+  if (!debug)
+    return E_POINTER;
+
+  *debug = nullptr;
+
+  // Applications commonly query the debug layer unconditionally and treat
+  // a failure as a broken driver. Hand out a no-op implementation instead.
+  if (iid == __uuidof(ID3D12Debug)) {
+    *debug = ref(new MTLD3D12Debug());
+    return S_OK;
+  }
+
+  WARN("D3D12GetDebugInterface: unknown interface query ", dxmt::str::format(iid));
   return E_NOINTERFACE;
 }
 

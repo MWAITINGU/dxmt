@@ -38,6 +38,21 @@
     __builtin_unreachable();                                                                                           \
   } while (0);
 
+/*
+ * This branch implements the D3D12 surface up to ID3D12Device10 /
+ * ID3D12GraphicsCommandList7, which only Wine's widl-generated d3d12.h
+ * declares. The vendored mingw-directx-headers submodule used by native builds
+ * stops at ID3D12Device1 / ID3D12GraphicsCommandList2, so src/meson.build only
+ * adds this target to cross builds. Fail loudly instead of producing a wall of
+ * "unknown type" errors if someone enables it in a native build anyway.
+ */
+#if !defined(__ID3D12Device10_FWD_DEFINED__)
+#error "dxmt/d3d12 requires ID3D12Device10 from Wine's d3d12 headers (native builds use the vendored mingw headers, which stop at ID3D12Device1)"
+#endif
+#if !defined(__ID3D12GraphicsCommandList7_FWD_DEFINED__)
+#error "dxmt/d3d12 requires ID3D12GraphicsCommandList7 from Wine's d3d12 headers"
+#endif
+
 namespace dxmt {
 
 class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList7 {

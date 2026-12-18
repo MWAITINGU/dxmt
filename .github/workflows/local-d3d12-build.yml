@@ -1,0 +1,71 @@
+name: local d3d12 build
+
+# Local-only verification workflow (personal fork, non-commercial testing).
+# The upstream CI workflow only runs on main/tags/PRs, so this branch needs its
+# own job to get a real cross build of the experimental d3d12 target.
+
+on:
+  push:
+    branches:
+      - 'local/**'
+  workflow_dispatch:
+
+env:
+  LLVM_MINGW_VERSION: "20260908"
+  LLVM_MINGW_DIR: llvm-mingw-20260908-ucrt-macos-universal
+  WINE_ARM64EC_VERSION: wine-11.2
+
+jobs:
+  build-d3d12-arm64ec:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Fetch cross toolchains
+        run: |
+          mkdir -p toolchains
+          curl -fL --retry 3 -o llvm.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${LLVM_MINGW_DIR}.tar.xz"
+          mkdir -p toolchains/llvm-mingw
+          tar -xJf llvm.tar.xz -C toolchains/llvm-mingw --strip-components=1
+          curl -fL --retry 3 -o wine.tar.gz \
+            "https://github.com/3Shain/wine/releases/download/${WINE_ARM64EC_VERSION}/${WINE_ARM64EC_VERSION}.tar.gz"
+          mkdir -p toolchains/wine
+          tar -xzf wine.tar.gz -C toolchains/wine --strip-components=1
+          toolchains/llvm-mingw/bin/arm64ec-w64-mingw32-gcc --version | head -1
+
+      - name: Install host llvm + meson
+        run: |
+          brew install llvm@15 || brew install llvm
+          python3 -m pip install --user meson ninja
+
+      - name: Configure
+        run: |
+          export PATH="$PWD/toolchains/llvm-mingw/bin:$PATH"
+          LLVM_PREFIX="$(brew --prefix llvm@15 2>/dev/null || brew --prefix llvm)"
+          echo "LLVM_PREFIX=$LLVM_PREFIX"
+          python3 -m mesonbuild.mesonmain setup build \
+            --cross-file build-arm64ec.txt \
+            -Denable_d3d12=true \
+            -Dnative_llvm_path="$LLVM_PREFIX" \
+            -Dwine_install_path="$PWD/toolchains/wine" \
+            --buildtype debugoptimized 2>&1 | tail -60
+
+      - name: Compile
+        run: |
+          export PATH="$PWD/toolchains/llvm-mingw/bin:$PATH"
+          python3 -m mesonbuild.mesonmain compile -C build 2>&1 | tail -200
+
+      - name: Upload d3d12 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: d3d12-arm64ec
+          path: |
+            build/src/d3d12/d3d12.dll
+            build/src/d3d12/*.so
+            build/meson-logs/meson-log.txt
+          if-no-files-found: warn

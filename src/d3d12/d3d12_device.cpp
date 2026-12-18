@@ -67,7 +67,8 @@ static D3D12_RESOURCE_STATES
 LayoutToResourceState(D3D12_BARRIER_LAYOUT Layout) {
   switch (Layout) {
   case D3D12_BARRIER_LAYOUT_COMMON:
-  case D3D12_BARRIER_LAYOUT_PRESENT:
+    // D3D12_BARRIER_LAYOUT_PRESENT is the same value as COMMON (0), so it is
+    // covered here and must not get a case of its own.
     return D3D12_RESOURCE_STATE_COMMON;
   case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
     return D3D12_RESOURCE_STATE_RENDER_TARGET;

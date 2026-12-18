@@ -50,6 +50,27 @@
 
 接口补齐的顺序建议：`CommandList3`（`SetSamplePositions`/`ResolveSubresourceRegion`/`SetViewInstanceMask`）→ `CommandList4`（`BeginRenderPass`/`EndRenderPass`/`SetPipelineState1`/`DispatchRays` 桩）→ `CommandList5/6`（VRS、`DispatchMesh`）→ `CommandList7`（`Barrier`）。设备侧 `Device6..10` 基本都是 `CreateCommittedResource2`、`GetCopyableFootprints1/2`、`CreateShaderCacheSession` 这类薄封装，按现有 `device_child` 模式平移即可。
 
+### 3.1.1 崩溃点清零（2026-12 已完成）
+
+`IMPLEMENT_ME` 宏体是 `abort()`，一个标题只要走到这些路径就整个进程死掉。现在除 32 位专属分支（`#ifdef __i386__` 的 descriptor heap）外，`src/d3d12` 里已无 `IMPLEMENT_ME`。处理原则是"能真做就真做，不能真做就降级并 WARN"：
+
+| 路径 | 处理 | 正确性代价 |
+|---|---|---|
+| `CopyTextureRegion`（缓冲→缓冲） | 真实现：整块一个 blit，pitch 不连续时按行 |
+| `AtomicCopyBufferUINT/UINT64` | 转发 `CopyBufferRegion` 整个源缓冲 | 依赖区间被当顺序提示 |
+| `SetMarker` | 空实现 | 无 |
+| `SetPredication` | WARN 后忽略 | 被预测的绘制会无条件执行（多画，不少画） |
+| `SOSetTargets` | WARN 后忽略 | 变换反馈不写出 |
+| `ExecuteBundle` | WARN，bundle 内命令被跳过 | 缺几何 |
+| `CopyTiles` / `UpdateTileMappings` / `CopyTileMappings` | WARN 后忽略 | 稀疏纹理本就不支持 |
+| `GetResourceTiling`（device/buffer/texture） | 返回空 tiling | 无 |
+| `CreateRenderTargetView`（PlaneSlice≠0、buffer） | 返回 `E_INVALIDARG` | 无（本来就是非法调用） |
+| `GetCachedBlob` | 返回 `E_FAIL` + 空 blob | 无 |
+| `GetCopyableFootprints`（未知 texel 尺寸） | 总字节报 0 | 调用方自行失败 |
+| 交换链 `Get/SetRotation`、`Get/SetSourceSize`、`Get/SetBackgroundColor`、`GetRestrictToOutput` | 真实现（旋转只接受 identity） | 无 |
+
+绑定层（`ID3D12GraphicsCommandList::ResourceBarrier`）仍然沿用主干的设计——编码器边界强制同步，屏障当优化提示忽略，增强屏障 `Barrier()` 同理。
+
 ### 3.2 wave intrinsics 映射
 
 **2026-12 更新：这一节在主干上已经实现，不需要新写 converter。** 核对 `src/airconv/nt/dxil_converter_base.cpp` 后确认现行映射如下，全部走已经存在的 `AIRBuilder` 接口：

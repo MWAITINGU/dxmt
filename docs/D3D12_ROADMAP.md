@@ -103,12 +103,20 @@
 
 ### 3.3 bindless（B 档关键路径）
 
-现有 `d3d12_descriptor_heap.cpp` 已经在用 `gpuResourceID`，说明数据通路已经存在，缺的是"整张堆可被 shader 动态索引"：
+**2026-12 更新：无需新写代码，只改上报。** 追溯 `src/airconv/dxbc_binding_rootsig.cpp:GetBufferDescriptor` 可见现有实现就是 bindless 形态：
 
-- descriptor heap 后端存储改为 `MTLBuffer`，元素为 `{resource_id, secondary_id, format}` 三元组
-- shader 侧 `ResourceDescriptorHeap[idx]` 翻译成"从 buffer 读 id → 用 `gpuResourceID` 反查资源"
-- 空描述符（null descriptor）必须返回 id=0 且 shader 侧安全退化，这是 D3D12 规范要求
-- typed→untyped 重解释沿现有 `Unsupported` 路径收敛，不要在这一步扩散
+```
+idx  = (Index - range.lower_bound + offset_in_table) * stride
+desc = load(heap_base + idx)
+```
+
+`Index` 是运行期 LLVM 值，`heap_base` 来自根参数的 64 位描述符表地址，堆本体是 app 自己指定大小的 `MTLBuffer`（`d3d12_descriptor_heap.cpp` 里 `descriptors_.resize(pDesc->NumDescriptors)`），既没有 1M 上限，也没有"一个表只能静态绑定一次"的限制。所以 `ResourceBindingTier 3` 是诚实的，`D3D12_OPTIONS.ResourceBindingTier` 已改为 `TIER_3`。
+
+仍然成立的约束，需要在使用方文档里写清：
+
+- 堆内容是**GPU 执行时**读取的，不是 set 时快照。所以"每帧往同一位置写描述符再 draw"必须改成环形缓冲（这是原生 D3D12 的 volatile descriptor 语义，不是本后端的限制）。
+- 空描述符（`nullptr` 描述符）依赖 app 写进去的 id=0，本后端不做额外校验。
+- `ResourceDescriptorHeap[idx]` / `SamplerDescriptorHeap[idx]`（SM6.6 的 heap-direct 访问）走的是另一条路径，`ProgrammableSamplePositions` 之外它还需要 64 位描述符地址直接来自根参数；当前没有实现，报的是 SM6.0，因此不会被使用。
 
 ### 3.4 mesh shader（B 档）
 

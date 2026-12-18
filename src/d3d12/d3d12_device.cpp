@@ -345,13 +345,26 @@ public:
       out->OutputMergerLogicOp = FALSE;
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
       out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
-      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
+      // Tier 3 (fully bindless) is honest here: a descriptor table range is
+      // resolved in the shader as heap_base + (index - lower_bound + offset) *
+      // stride with a fully dynamic index (see GetBufferDescriptor in
+      // airconv/dxbc_binding_rootsig.cpp), so a shader may pick any descriptor
+      // out of a shader-visible heap and unbounded ranges need no special
+      // handling on this side. The descriptor heap itself is a plain Metal
+      // buffer sized by the app, so it is not capped at 1M entries either.
+      // Caveat, same as native D3D12: heap contents are read when the GPU runs
+      // the command, so an app that overwrites descriptors between draws must
+      // ring-buffer the heap.
+      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
       out->PSSpecifiedStencilRefSupported = TRUE;
       out->TypedUAVLoadAdditionalFormats = TRUE;
-      out->ROVsSupported = TRUE;
+      // Rasterizer-ordered views have no Metal equivalent.
+      out->ROVsSupported = FALSE;
       out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
       out->MaxGPUVirtualAddressBitsPerResource = 48;
-      out->StandardSwizzle64KBSupported = TRUE;
+      // Metal has no 64KB standard swizzle layout; apps must fall back to the
+      // row-major footprints we report from GetCopyableFootprints.
+      out->StandardSwizzle64KBSupported = FALSE;
       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
       out->CrossAdapterRowMajorTextureSupported = FALSE;
       out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;

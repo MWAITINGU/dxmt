@@ -13,7 +13,8 @@
 | Feature 查询 | 已实现 18 项，缺 `OPTIONS5/6/8..11/13..16`、`EXISTING_HEAPS`、`CROSS_NODE` 等 |
 | 调试层 | `D3D12GetDebugInterface` 直接 `E_NOINTERFACE` |
 | 已具备的底层能力 | root signature 1.0/1.1、descriptor heap（已用 `gpuResourceID`）、GS/TS 经 Metal mesh pipeline、mesh ICB（Apple9）、遮挡/时间戳查询、fence、swapchain、MSAA、`MTLBinaryArchive`、`MTLResidencySet` |
-| 未具备 | DXR、mesh shader、VRS、tiled/reserved resources、enhanced barriers、bindless（tier 3）、别名堆、copy queue 时间戳、wave ops 上报 |
+| Wave intrinsics | airconv 侧 `dxil_converter_base.cpp` 已完整降级 SM6.0 全部 wave op（lane index/count 走 `get_thread_index_in_simdgroup`/`get_simdgroup_size`，其余走 `air.simd_*` / `air.quad_shuffle*`）；本分支把 `D3D12_OPTIONS1.WaveOps` 从 0 改为 TRUE、lane 数上报 32 |
+| 未具备 | DXR、mesh shader、VRS、tiled/reserved resources、enhanced barriers、bindless（tier 3）、别名堆、copy queue 时间戳、SM6.1+ 的 wave 子集（`WaveMatch`/`WaveMultiPrefix`/`QuadVote`） |
 
 结论：底层（Metal 侧）已经具备做 12_0 级实现的大部分材料，缺的是**接口面**和**着色器前端上限**，不是架构。
 
@@ -51,20 +52,33 @@
 
 ### 3.2 wave intrinsics 映射
 
-| DXIL | MSL |
-|---|---|
-| `WaveGetLaneIndex` | `thread_index_in_simdgroup` |
-| `WaveGetLaneCount` | `threads_per_simdgroup` |
-| `WaveReadLaneAt` | `simd_shuffle` |
-| `WaveActiveAllTrue/AnyTrue` | `simd_all/simd_any` |
-| `WaveActiveBallot` | `simd_ballot` + 拆两组 32 位 |
-| `WaveActiveCountBits` | `simd_popcount(simd_ballot(x))` |
-| `WavePrefixSum/Product` | `simd_prefix_exclusive_sum` 等 |
-| `WaveActiveSum/Min/Max` | `simd_sum/simd_min/simd_max` |
-| `WaveMatch`（6.5） | ballot 位图循环（无原生对应） |
-| `QuadRead*` | `quad_*` |
+**2026-12 更新：这一节在主干上已经实现，不需要新写 converter。** 核对 `src/airconv/nt/dxil_converter_base.cpp` 后确认现行映射如下，全部走已经存在的 `AIRBuilder` 接口：
 
-`WaveOps` 上报要注意功耗/正确性两侧：Apple GPU 固定 32 lane；Intel/AMD Mac 需按 family 分别取值。上报之前必须先让 converter 在所有 stage 上都正确实现，否则 `WaveGetLaneCount` 返回 fake 值会静默算错。
+| DXIL | 实际使用的 AIR 接口 | 位置 |
+|---|---|---|
+| `WaveGetLaneIndex` | `CreateGetBuiltinID("get_thread_index_in_simdgroup")` | `EmitDxilOp` |
+| `WaveGetLaneCount` | `CreateGetBuiltinID("get_simdgroup_size")` | 同上 |
+| `WaveIsFirstLane` | `CreateSIMDIsFirst()` | 同上 |
+| `WaveAnyTrue` / `WaveAllTrue` | `CreateSIMDAllAny(expr, any)` | 同上 |
+| `WaveActiveAllEqual` | 专用 `EmitWaveActiveAllEqual` | 同上 |
+| `WaveActiveBallot` | `CreateSIMDBallot` → i64 拆成 `uint2` | 同上 |
+| `WaveReadLaneAt` / `QuadReadLaneAt` | `EmitReadLaneAt(Call, quad)` → `air.simd_shuffle` / `air.quad_shuffle` | 同上 |
+| `WaveReadLaneFirst` | `CreateSIMDBroadcastFirst` | 同上 |
+| `WaveActiveOp`（sum/product/min/max） | `CreateSIMDOp(simd_sum..)` | 同上 |
+| `WaveActiveBit`（and/or/xor） | `CreateSIMDOp(simd_and..)` | 同上 |
+| `WavePrefixOp` | `CreateSIMDOp(..., Prefix=true)` → `air.simd_prefix_exclusive_*` | 同上 |
+| `WaveActiveBitCount` / `WavePrefixBitCount` | `CreateSIMDOp(simd_sum, zext(i1))` | 同上 |
+| `QuadOp`（sum/min/max） | `EmitQuadOp` → 两次 `air.quad_shuffle_xor` | 同上 |
+| `WaveMatch`（6.5）、`WaveMultiPrefix*`（6.5）、`QuadVote`/`IsHelperLane`（6.6） | 未实现（会走 `unsupported`） | — |
+| 64 位 wave op | 显式 `unsupported`（`air.simd_*` 无 i64 形态） | — |
+
+因此 A 档这一项只剩**上报**：`D3D12_FEATURE_D3D12_OPTIONS1` 里 `WaveOps=TRUE`、`WaveLaneCountMin/Max=32`、`TotalLaneCount=1024`，`Int64ShaderOps` 保持 `FALSE`（converter 明确拒绝 64 位）。已在 `d3d12_device.cpp` 落地。
+
+剩余注意点：
+- Apple GPU 固定 32 lane，运行时真值仍由 `get_simdgroup_size` 在 shader 里查；上报值是给引擎做静态假设用的。
+- Intel/AMD Mac 的 SIMD-group 宽度不一定是 32，需按 GPU family 分支（`supportsFamily(Apple7)` 之后可取 32，其他建议保持 `WaveOps=FALSE`）。
+- SM6.0 的 wave op 只保证 compute 可用；fragment 段 wave op 属 6.6，不要顺手打开。
+- `WaveGetLaneIndex` 在非 compute stage 上没有意义，`unsupported` 更安全。
 
 ### 3.3 bindless（B 档关键路径）
 
@@ -107,6 +121,34 @@
 2. 指定的 sample 集跑通（A 档：DirectX-Graphics-Samples 的 HelloTriangle/ExecuteIndirect/Compute；B 档：MeshShader 与 SparseResources 示例）
 3. 至少一个真实标题能从启动跑到可交互
 4. 无新增的 `E_NOTIMPL` 调用路径
+
+### 5.1 本机（Mac）验证本分支的具体步骤
+
+本分支的改动没有在开发机上编译过（开发机只有 Homebrew，缺 meson/ninja/mingw-w64/LLVM15/Wine），所以第一件事是**先编译**：
+
+```bash
+brew install meson ninja mingw-w64 llvm@15
+export PATH="$(brew --prefix llvm@15)/bin:$PATH"
+
+cd /path/to/dxmt
+meson setup build --cross-file build-win64.txt -Denable_d3d12=true -Dbuildtype=debug
+meson compile -C build
+```
+
+`-Denable_d3d12=true` 不能省，D3D12 默认不参与构建。若报 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 未定义，说明交叉编译用的 Wine 头太旧，把 `src/d3d12/d3d12_device.hpp` 里的基类降到 `ID3D12Device9` / `ID3D12GraphicsCommandList6` 即可，其余代码不需要动。
+
+编译通过后按能力逐项验：
+
+| 验证目标 | 做法 | 期望 |
+|---|---|---|
+| 能力查询不炸 | 任意 D3D12 sample 启动 | `d3d12.log` 里没有 `unhandled feature`，`OPTIONS5..16` 都是具体值而非 `E_NOTIMPL` |
+| 调试层 | `D3D12GetDebugInterface(IID_PPV_ARGS(&debug)); debug->EnableDebugLayer();` | 返回 `S_OK`，不崩 |
+| 接口面 | 对 device/command list `QueryInterface` 到 `ID3D12Device10` / `ID3D12GraphicsCommandList7` | 返回 `S_OK` |
+| wave ops | 跑一个 compute shader，用 `WaveActiveSum` + `WaveGetLaneIndex` 做归约，和 CPU 结果比对 | 结果一致；`WaveLaneCountMin` 读到 32 |
+| render pass | 用 `BeginRenderPass` 画一帧 | 画面与走普通 `OMSetRenderTargets` 一致 |
+| 屏障 | `ID3D12GraphicsCommandList7::Barrier` 传 `D3D12_BARRIER_GROUP` | 不 abort，资源内容正确 |
+
+wave ops 是这批改动里唯一会让**已有标题行为发生变化**的（其他都是补接口面）；如果某个标题升级后画面反而错了，先把 `WaveOps` 改回 `FALSE` 复现，用二分定位是哪类 wave op 用法出问题。
 
 ## 6. 风险
 

@@ -380,6 +380,26 @@ public:
       out->DynamicDepthBiasSupported = FALSE; // TODO(d3d12): ID3D12GraphicsCommandList9::RSSetDepthBias
       return S_OK;
     }
+    case D3D12_FEATURE_D3D12_OPTIONS17: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS17 *>(pFeatureData);
+      // Metal samplers only accept normalized coordinates, and there is no
+      // manual write tracking: the encoder boundary is the only place where
+      // resource state transitions are materialized.
+      out->NonNormalizedCoordinateSamplersSupported = FALSE;
+      out->ManualWriteTrackingResourceSupported = FALSE;
+      return S_OK;
+    }
+    case D3D12_FEATURE_D3D12_OPTIONS18: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS18 *>(pFeatureData);
+      // Render passes are accepted (tier 0) and never invalidate the command
+      // list, so the render pass API is usable as advertised.
+      out->RenderPassesValid = TRUE;
+      return S_OK;
+    }
     case D3D12_FEATURE_D3D12_OPTIONS2: {
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2))
         return E_INVALIDARG;
@@ -681,6 +701,38 @@ public:
       out->Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
       return S_OK;
     }
+    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      // No protected resource session is implemented, so there is no type.
+      out->Count = 0;
+      return S_OK;
+    }
+    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      // The count must be zero on entry (the caller sizes the array from
+      // PROTECTED_RESOURCE_SESSION_TYPE_COUNT); anything else is a driver
+      // mismatch, not a supported configuration.
+      if (out->Count != 0)
+        return E_INVALIDARG;
+      return S_OK;
+    }
+    case D3D12_FEATURE_SERIALIZATION: {
+      if (DataSize != sizeof(D3D12_FEATURE_DATA_SERIALIZATION))
+        return E_INVALIDARG;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SERIALIZATION *>(pFeatureData);
+      if (out->NodeIndex > 0)
+        return E_INVALIDARG;
+      out->HeapSerializationTier = D3D12_HEAP_SERIALIZATION_TIER_0;
+      return S_OK;
+    }
     case D3D12_FEATURE_QUERY_META_COMMAND: {
       if (DataSize != sizeof(D3D12_FEATURE_DATA_QUERY_META_COMMAND))
         return E_INVALIDARG;
@@ -691,8 +743,11 @@ public:
     default:
       break;
     }
-    ERR("CheckFeatureSupport: unhandled feature ", Feature);
-    return E_NOTIMPL;
+    // An unknown feature enum is a caller bug, and D3D expects E_INVALIDARG
+    // for it. E_NOTIMPL here used to be treated as a fatal initialisation
+    // failure by several engines even though it only meant "newer than us".
+    WARN("CheckFeatureSupport: unknown feature ", Feature);
+    return E_INVALIDARG;
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -1000,7 +1055,12 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
-    return E_NOTIMPL;
+    // Tiled resources are reported as tier 0 (NOT_SUPPORTED), and the D3D
+    // contract for that configuration is a hard failure here so applications
+    // take their non-tiled fallback instead of tiling into an empty page table.
+    WARN("CreateReservedResource: tiled resources are not supported");
+    InitReturnPtr(resource);
+    return E_INVALIDARG;
   };
 
   /* ---------- ID3D12Device8 ---------- */
@@ -1014,12 +1074,17 @@ public:
       *__ret = {};
       return __ret;
     }
-    if (NumResourceDescs > 1)
-      WARN("GetResourceAllocationInfo2: ", NumResourceDescs, " descriptors given, only the first is honoured");
-    if (pResourceAllocationInfo1)
-      *pResourceAllocationInfo1 = {};
-    auto desc = ConvertResourceDesc1(pResourceDescs[0]);
-    return GetResourceAllocationInfo(__ret, VisibleMask, 1, &desc);
+    // The only difference to GetResourceAllocationInfo1 is the descriptor
+    // type: D3D12_RESOURCE_DESC1 carries SamplerFeedbackMipRegion, which the
+    // backend has no use for. Convert first so both entry points agree on
+    // alignment, size and the per-resource offsets in
+    // pResourceAllocationInfo1.
+    std::vector<D3D12_RESOURCE_DESC> descs(NumResourceDescs);
+    for (UINT i = 0; i < NumResourceDescs; i++)
+      descs[i] = ConvertResourceDesc1(pResourceDescs[i]);
+    return GetResourceAllocationInfo1(
+        __ret, VisibleMask, NumResourceDescs, descs.data(), pResourceAllocationInfo1
+    );
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1120,7 +1185,9 @@ public:
       const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession,
       UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource
   ) {
-    return E_NOTIMPL;
+    // Same tier 0 answer as CreateReservedResource: the layout is irrelevant
+    // because nothing can be created.
+    return CreateReservedResource(pDesc, LayoutToResourceState(InitialLayout), pOptimizedClearValue, riid, ppvResource);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1147,7 +1214,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   Evict(UINT ObjectCount, ID3D12Pageable *const *objects) {
-    return E_NOTIMPL;
+    // MakeResident/Evict are residency hints. Everything dxmt allocates stays
+    // resident (Metal owns the residency set), so both directions succeed
+    // without touching the object. E_NOTIMPL here made engines abort their
+    // budget trimming loop.
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -1570,14 +1641,32 @@ public:
       D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects, ID3D12Pageable *const *ppObjects, ID3D12Fence *pFence,
       UINT64 FenceValue
   ) {
-    return E_NOTIMPL;
+    // The whole allocation is always resident, so the operation completes as
+    // soon as it is enqueued. The fence still has to be signalled, otherwise
+    // callers that wait on it never make progress.
+    if (pFence)
+      return pFence->Signal(FenceValue);
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE
   CreateCommandList1(
       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid, void **ppCommandList
   ) {
-    return E_NOTIMPL;
+    InitReturnPtr(ppCommandList);
+    if (Flags != D3D12_COMMAND_LIST_FLAG_NONE)
+      WARN("CreateCommandList1: command list flag ", Flags, " is not supported, ignoring");
+    // X1 is the "closed, no initial PSO" flavour: the device allocates an
+    // allocator itself and hands back a list already in the closed state.
+    Com<ID3D12CommandAllocator> allocator;
+    HRESULT hr = CreateCommandAllocator(Type, IID_ID3D12CommandAllocator, (void **)&allocator);
+    if (FAILED(hr))
+      return hr;
+    hr = CreateCommandList(NodeMask, Type, allocator.ptr(), nullptr, riid, ppCommandList);
+    if (FAILED(hr))
+      return hr;
+    static_cast<ID3D12GraphicsCommandList *>(*ppCommandList)->Close();
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1591,12 +1680,22 @@ public:
       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
       ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
   ) {
-    return E_NOTIMPL;
+    // Protected resources are reported as unsupported, and callers that still
+    // pass a session get the unprotected path rather than a failed creation:
+    // content protection has no Metal equivalent anyway.
+    if (pSession)
+      WARN("CreateCommittedResource1: protected resources are not supported, ignoring the session");
+    return CreateCommittedResource(
+        pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource
+    );
   }
 
   HRESULT STDMETHODCALLTYPE
   CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppHeap) {
-    return E_NOTIMPL;
+    InitReturnPtr(ppHeap);
+    if (pSession)
+      WARN("CreateHeap1: protected resources are not supported, ignoring the session");
+    return CreateHeap(pDesc, riid, ppHeap);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1605,7 +1704,9 @@ public:
       const D3D12_CLEAR_VALUE *OptimizedClearValue, ID3D12ProtectedResourceSession *pSession, REFIID riid,
       void **ppResource
   ) {
-    return E_NOTIMPL;
+    if (pSession)
+      WARN("CreateReservedResource1: protected resources are not supported, ignoring the session");
+    return CreateReservedResource(pDesc, InitialState, OptimizedClearValue, riid, ppResource);
   }
 
   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE

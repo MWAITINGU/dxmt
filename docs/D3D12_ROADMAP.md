@@ -71,6 +71,29 @@
 
 绑定层（`ID3D12GraphicsCommandList::ResourceBarrier`）仍然沿用主干的设计——编码器边界强制同步，屏障当优化提示忽略，增强屏障 `Barrier()` 同理。
 
+### 3.1.2 创建入口与提示类 API（2026-12-18）
+
+这一轮补的都是"引擎初始化阶段一定会撞到、撞到就当作致命错误"的路径，全部是前端语义，不需要新的 Metal ABI：
+
+| 入口 | 改动 | 说明 |
+|---|---|---|
+| `CreateCommandList1` | 真实现 | 内部自建 allocator，按 X1 语义返回**已关闭**的命令列表；`Flags` 非 0 只 WARN，不影响创建 |
+| `CreateCommittedResource1` / `CreateHeap1` / `CreateReservedResource1` | 真实现 | 与已有的 `CreateCommittedResource2` 一致：忽略 protected session 转入非保护路径（保护内容在 Metal 上没有对应物） |
+| `CreateReservedResource` / `CreateReservedResource2` | 明确失败 | `TiledResourcesTier` 报 0，按 D3D 约定在这里返回 `E_INVALIDARG`，让引擎走非 tiled 回退而不是给一张空页表 |
+| `Evict` | `S_OK` | 驻留（residency）只是提示，dxmt 的分配始终常驻；原来返回 `E_NOTIMPL` 会让引擎的预算裁剪循环直接中止 |
+| `EnqueueMakeResident` | 真实现 | 立即以 `FenceValue` 信号 `pFence`；不信号会让等待该 fence 的线程永久阻塞 |
+| `GetResourceAllocationInfo2` | 多 desc | 先把 `D3D12_RESOURCE_DESC1` 数组降为 `D3D12_RESOURCE_DESC`，再复用 `GetResourceAllocationInfo1` 的逐资源 offset/对齐累加，`pResourceAllocationInfo1` 逐项填充 |
+| `CheckFeatureSupport` 的 `default` | `E_INVALIDARG` | 原来返回 `E_NOTIMPL`，但规范里"未知特性值"就是 `E_INVALIDARG`；`E_NOTIMPL` 被部分引擎当作致命初始化错误 |
+| 新增 `OPTIONS17` | 两项均 FALSE | Metal 采样器只接受归一化坐标；写跟踪只有编码器边界 |
+| 新增 `OPTIONS18` | `RenderPassesValid = TRUE` | render pass API 已被接受且不会让命令列表失效 |
+| 新增 `SERIALIZATION` | tier 0 | 堆不可序列化 |
+| 新增 `PROTECTED_RESOURCE_SESSION_TYPE_COUNT` / `_TYPES` | 0 个类型 | 与 `PROTECTED_RESOURCE_SESSION_SUPPORT = NONE` 自洽 |
+
+至此 `D3D12_FEATURE` 枚举在 `mingw-w64 14` 头文件里的 38 个值只有 `D3D12_FEATURE_VIDEO_*` 系列（值 20~23）与 `QUERY_META_COMMAND` 仍走失败路径，前者是视频解码能力、后者是有意返回 `E_INVALIDARG`（无元命令实现）。
+
+**编译验证状态**：本机的 `mingw-w64 16.2`（`x86_64-w64-mingw32-g++`，头文件带 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 全量声明）已能把 `src/d3d12` 全部 21 个翻译单元编成目标文件（`-c -O1`，21/21 成功），这是本分支第一次拿到真实的编译结果。Wine 的 `wine-11.2` 安装树（`aarch64-windows` 静态库 + `winebuild`）也已就位，arm64ec 目标的完整链接需要在有 GitHub Actions runner 的环境里跑通（见 `.github/workflows/local-d3d12-build.yml`）。
+
+
 ### 3.2 wave intrinsics 映射
 
 **2026-12 更新：这一节在主干上已经实现，不需要新写 converter。** 核对 `src/airconv/nt/dxil_converter_base.cpp` 后确认现行映射如下，全部走已经存在的 `AIRBuilder` 接口：

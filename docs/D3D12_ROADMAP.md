@@ -127,6 +127,10 @@
 本分支的改动没有在开发机上编译过（开发机只有 Homebrew，缺 meson/ninja/mingw-w64/LLVM15/Wine），所以第一件事是**先编译**：
 
 ```bash
+# 国内网络下先换 bottle 源，否则 ghcr.io 几乎拉不动（实测中科大镜像 5.7MB/s）
+export HOMEBREW_BOTTLE_DOMAIN=https://mirrors.ustc.edu.cn/homebrew-bottles
+export HOMEBREW_API_DOMAIN=https://mirrors.ustc.edu.cn/homebrew-bottles/api
+
 brew install meson ninja mingw-w64 llvm@15
 export PATH="$(brew --prefix llvm@15)/bin:$PATH"
 
@@ -135,7 +139,10 @@ meson setup build --cross-file build-win64.txt -Denable_d3d12=true -Dbuildtype=d
 meson compile -C build
 ```
 
-`-Denable_d3d12=true` 不能省，D3D12 默认不参与构建。若报 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 未定义，说明交叉编译用的 Wine 头太旧，把 `src/d3d12/d3d12_device.hpp` 里的基类降到 `ID3D12Device9` / `ID3D12GraphicsCommandList6` 即可，其余代码不需要动。
+`-Denable_d3d12=true` 不能省，D3D12 默认不参与构建，而且**只在交叉构建下生效**（原生构建用的 `include/native/directx` 子模块只到 `ID3D12Device1`/`ID3D12GraphicsCommandList2`，`src/meson.build` 会跳过并打印 warning）。
+
+另外本机的实测结论：只装 Command Line Tools 是不够的，`src/airconv/shaders/*.metal` 需要 `xcrun metal`，必须在 Xcode 16+ 里才能找到（`sudo xcode-select -s /Applications/Xcode.app`）。缺 Xcode 时原生构建会在 165 个目标里的第 2 个就停在 `xcrun: error: unable to find utility "metal"`。
+若报 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 未定义，说明交叉编译用的 Wine 头太旧，把 `src/d3d12/d3d12_device.hpp` 里的基类降到 `ID3D12Device9` / `ID3D12GraphicsCommandList6` 即可，其余代码不需要动。
 
 编译通过后按能力逐项验：
 

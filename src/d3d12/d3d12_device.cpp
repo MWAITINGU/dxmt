@@ -106,7 +106,8 @@ public:
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
-        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
+        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
+        riid == __uuidof(ID3D12Device7)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -530,6 +531,35 @@ public:
     ERR("CheckFeatureSupport: unhandled feature ", Feature);
     return E_NOTIMPL;
   };
+
+  HRESULT STDMETHODCALLTYPE
+  SetBackgroundProcessingMode(
+      D3D12_BACKGROUND_PROCESSING_MODE Mode, D3D12_MEASUREMENTS_ACTION MeasurementsAction,
+      HANDLE hEventToSignalUponCompletion, WINBOOL *pbFurtherMeasurementsDesired
+  ) {
+    // There is no background shader compilation to throttle or measure, so
+    // every request completes immediately and no more measurements are wanted.
+    if (pbFurtherMeasurementsDesired)
+      *pbFurtherMeasurementsDesired = FALSE;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  AddToStateObject(
+      const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObjectToGrowFrom, REFIID riid,
+      void **ppNewStateObject
+  ) {
+    WARN("AddToStateObject: state objects are not supported");
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateProtectedResourceSession1(
+      const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *pDesc, REFIID riid, void **ppSession
+  ) {
+    WARN("CreateProtectedResourceSession1: protected resources are not supported");
+    return E_NOTIMPL;
+  }
 
   HRESULT STDMETHODCALLTYPE
   CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap) {

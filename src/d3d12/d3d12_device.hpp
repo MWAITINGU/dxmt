@@ -40,7 +40,7 @@
 
 namespace dxmt {
 
-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
+class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList4 {
 public:
   EncoderData *entry;
   size_t encoder_count;
@@ -170,7 +170,7 @@ public:
   virtual void ReleasePrivate() = 0;
 };
 
-class MTLD3D12Device : public ID3D12Device5 {
+class MTLD3D12Device : public ID3D12Device7 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
 

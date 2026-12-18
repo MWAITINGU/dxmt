@@ -314,7 +314,8 @@ public:
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
-        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2)) {
+        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
+        riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -2014,7 +2015,9 @@ public:
 
   void STDMETHODCALLTYPE
   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
-    IMPLEMENT_ME
+    // Programmable sample positions have no Metal equivalent; the device
+    // reports D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED.
+    WARN("SetSamplePositions: programmable sample positions are not supported, ignoring");
   }
 
   void STDMETHODCALLTYPE
@@ -2022,12 +2025,21 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
-    IMPLEMENT_ME
+    if (ResolveMode != D3D12_RESOLVE_MODE_AVERAGE) {
+      WARN("ResolveSubresourceRegion: resolve mode ", ResolveMode, " is not supported, resolving average");
+    }
+    if (pSrcRect || DstX || DstY) {
+      // Metal's multisample resolve always covers a full subresource.
+      WARN("ResolveSubresourceRegion: sub-region resolve is not supported, resolving the whole subresource");
+    }
+    ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
   }
 
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
-    IMPLEMENT_ME
+    // View instancing is reported as D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED.
+    if (Mask)
+      WARN("SetViewInstanceMask: view instancing is not supported, ignoring mask ", Mask);
   }
 
   void STDMETHODCALLTYPE
@@ -2057,6 +2069,121 @@ public:
       cmd_cp.dst_offset = DstOffset;
       cmd_cp.copy_length = sizeof(uint32_t);
     }
+  }
+
+  void STDMETHODCALLTYPE
+  SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession) {
+    if (pProtectedResourceSession)
+      WARN("SetProtectedResourceSession: protected resources are not supported, ignoring");
+  }
+
+  /**
+   * \brief D3D12 render pass, implemented at tier 0.
+   *
+   * Metal has no tile-memory residency that maps onto a D3D12 render pass, so
+   * a pass degenerates into "switch attachments and honour the beginning
+   * accesses". Clearing is emulated through the existing clear encoders.
+   *
+   * TODO(d3d12): honour D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD as a
+   * dont-care store action once the render encoder carries per-attachment
+   * store actions coming from the pass description.
+   */
+  void STDMETHODCALLTYPE
+  BeginRenderPass(
+      UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
+      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
+  ) {
+    if (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS))
+      WARN("BeginRenderPass: suspending/resuming passes are not supported, treating as a pass boundary");
+
+    if (NumRenderTargets > 8) {
+      ERR("BeginRenderPass: ", NumRenderTargets, " render targets exceed the limit");
+      return;
+    }
+
+    EndCommandListPass();
+
+    for (unsigned i = 0; i < NumRenderTargets; i++) {
+      if (pRenderTargets[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+        const auto &ClearValue = pRenderTargets[i].BeginningAccess.Clear.ClearValue;
+        ClearRenderTargetView(pRenderTargets[i].cpuDescriptor, ClearValue.Color, 0, nullptr);
+      }
+    }
+
+    if (pDepthStencil) {
+      D3D12_CLEAR_FLAGS ClearFlags = static_cast<D3D12_CLEAR_FLAGS>(0);
+      if (pDepthStencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+        ClearFlags = static_cast<D3D12_CLEAR_FLAGS>(ClearFlags | D3D12_CLEAR_FLAG_DEPTH);
+      if (pDepthStencil->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+        ClearFlags = static_cast<D3D12_CLEAR_FLAGS>(ClearFlags | D3D12_CLEAR_FLAG_STENCIL);
+      if (ClearFlags) {
+        ClearDepthStencilView(
+            pDepthStencil->cpuDescriptor, ClearFlags,
+            pDepthStencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
+            pDepthStencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr
+        );
+      }
+    }
+
+    num_rtvs = NumRenderTargets;
+    for (unsigned i = 0; i < NumRenderTargets; i++)
+      rtvs[i] = pRenderTargets[i].cpuDescriptor;
+    dsv = pDepthStencil ? pDepthStencil->cpuDescriptor : D3D12_CPU_DESCRIPTOR_HANDLE();
+  }
+
+  void STDMETHODCALLTYPE
+  EndRenderPass() {
+    EndCommandListPass();
+  }
+
+  void STDMETHODCALLTYPE
+  InitializeMetaCommand(
+      ID3D12MetaCommand *pMetaCommand, const void *pInitializationParametersData,
+      SIZE_T InitializationParametersDataSizeInBytes
+  ) {
+    WARN("InitializeMetaCommand: meta commands are not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  ExecuteMetaCommand(
+      ID3D12MetaCommand *pMetaCommand, const void *pExecutionParametersData, SIZE_T ExecutionParametersDataSizeInBytes
+  ) {
+    WARN("ExecuteMetaCommand: meta commands are not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  BuildRaytracingAccelerationStructure(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
+      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs
+  ) {
+    WARN("BuildRaytracingAccelerationStructure: raytracing is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  EmitRaytracingAccelerationStructurePostbuildInfo(
+      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
+      const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData
+  ) {
+    WARN("EmitRaytracingAccelerationStructurePostbuildInfo: raytracing is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  CopyRaytracingAccelerationStructure(
+      D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
+      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode
+  ) {
+    WARN("CopyRaytracingAccelerationStructure: raytracing is not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  SetPipelineState1(ID3D12StateObject *pStateObject) {
+    if (pStateObject)
+      WARN("SetPipelineState1: state objects are not supported, ignoring");
+  }
+
+  void STDMETHODCALLTYPE
+  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
+    WARN("DispatchRays: raytracing is not supported, ignoring");
   }
 };
 

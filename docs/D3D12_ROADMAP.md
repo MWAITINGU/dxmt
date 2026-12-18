@@ -6,8 +6,8 @@
 
 | 维度 | 现状 |
 |---|---|
-| 设备接口 | `ID3D12Device` ~ `ID3D12Device5`（5 及以后多为空实现） |
-| 命令列表 | `ID3D12GraphicsCommandList` ~ `2` |
+| 设备接口 | 主干为 `ID3D12Device` ~ `5`；本分支已补到 `7`（`6/7` 为 `SetBackgroundProcessingMode`、`AddToStateObject`、`CreateProtectedResourceSession1`） |
+| 命令列表 | 主干为 `~2`；本分支已补到 `4`（`3` 只有 `SetProtectedResourceSession`，`4` 为 render pass + 元命令/光追桩） |
 | Feature Level | 上报上限 `11_1`（`FEATURE_LEVELS` 里 `min(max_level, 11_1)`） |
 | Shader Model | 上报上限 `6.0`；`dxil_converter` 无版本门禁，实际能吃多少未定义 |
 | Feature 查询 | 已实现 18 项，缺 `OPTIONS5/6/8..11/13..16`、`EXISTING_HEAPS`、`CROSS_NODE` 等 |

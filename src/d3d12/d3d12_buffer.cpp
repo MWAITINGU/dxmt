@@ -241,8 +241,8 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    IMPLEMENT_ME
-    return S_OK;
+    // A buffer cannot be a render target.
+    return E_INVALIDARG;
   };
 
   virtual HRESULT STDMETHODCALLTYPE
@@ -254,7 +254,16 @@ public:
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) {
-    IMPLEMENT_ME
+    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED; report
+    // an empty tiling instead of aborting.
+    if (TotalTileCount)
+      *TotalTileCount = 0;
+    if (PackedMipInfo)
+      *PackedMipInfo = {};
+    if (StandardTitleShape)
+      *StandardTitleShape = {};
+    if (SubresourceTilingCount)
+      *SubresourceTilingCount = 0;
   };
 };
 

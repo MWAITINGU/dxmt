@@ -1126,8 +1126,58 @@ public:
                              ? (src_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
                              : WMTBlitOptionNone;
       } else {
-        // so it is buffer to buffer copy?
-        IMPLEMENT_ME
+        // Both sides are buffers. Per the D3D12 rules the source box and
+        // DstX/Y/Z are ignored in this case: the region is described purely by
+        // the source footprint, and Width of a buffer footprint is a byte
+        // count, so no format conversion is involved.
+        auto &src = static_cast<MTLD3D12Resource *>(pSrc->pResource)->buffer;
+        if (!src)
+          return;
+
+        const auto &src_fp = pSrc->PlacedFootprint.Footprint;
+        const auto &dst_fp = pDst->PlacedFootprint.Footprint;
+        if (src_fp.Format != dst_fp.Format) {
+          WARN("CopyTextureRegion: buffer to buffer copy with mismatched formats");
+          return;
+        }
+        if (src_fp.Width > dst_fp.Width) {
+          WARN("CopyTextureRegion: buffer to buffer copy wider than the destination footprint");
+          return;
+        }
+
+        const uint64_t row_bytes = src_fp.Width;
+        const uint32_t rows = src_fp.Height ? src_fp.Height : 1;
+        const uint32_t slices = src_fp.Depth ? src_fp.Depth : 1;
+        const uint64_t src_pitch = src_fp.RowPitch;
+        const uint64_t dst_pitch = dst_fp.RowPitch;
+
+        if (src_pitch == row_bytes && dst_pitch == row_bytes) {
+          // Fully contiguous on both sides: one blit for the whole region.
+          auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+          cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+          cmd_cp.src = src->current()->buffer();
+          cmd_cp.src_offset = pSrc->PlacedFootprint.Offset;
+          cmd_cp.dst = dst->current()->buffer();
+          cmd_cp.dst_offset = pDst->PlacedFootprint.Offset;
+          cmd_cp.copy_length = row_bytes * rows * slices;
+          return;
+        }
+
+        // Padded footprints: copy one row at a time. Buffer footprints advance
+        // by Height * RowPitch per depth slice.
+        for (uint32_t z = 0; z < slices; z++) {
+          const uint64_t src_slice_off = pSrc->PlacedFootprint.Offset + (uint64_t)z * rows * src_pitch;
+          const uint64_t dst_slice_off = pDst->PlacedFootprint.Offset + (uint64_t)z * rows * dst_pitch;
+          for (uint32_t y = 0; y < rows; y++) {
+            auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd_cp.src = src->current()->buffer();
+            cmd_cp.src_offset = src_slice_off + (uint64_t)y * src_pitch;
+            cmd_cp.dst = dst->current()->buffer();
+            cmd_cp.dst_offset = dst_slice_off + (uint64_t)y * dst_pitch;
+            cmd_cp.copy_length = row_bytes;
+          }
+        }
       }
     }
   };
@@ -1175,7 +1225,9 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
-    IMPLEMENT_ME
+    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED, so a
+    // well behaved title never gets here; do not abort if one does.
+    WARN("CopyTiles: tiled resources are not supported, ignoring");
   };
 
   void STDMETHODCALLTYPE ResolveSubresource(
@@ -1312,7 +1364,13 @@ public:
     // optimization hints later)
   };
 
-  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
+    // Bundles are recorded into a separate encoder array; replaying them would
+    // mean splicing that array into this list. Ignoring the bundle keeps the
+    // title running instead of aborting, but its draws are skipped, so this is
+    // visible as missing geometry rather than as a crash.
+    WARN("ExecuteBundle: bundles are not supported, skipping the recorded bundle");
+  };
 
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     // no need to do anything here because because we encode the full descriptor table address in root argument
@@ -1496,7 +1554,9 @@ public:
   };
 
   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
-    IMPLEMENT_ME
+    // Stream output has no Metal equivalent in this backend; the draws still
+    // run, they just do not write their SO buffers.
+    WARN("SOSetTargets: stream output is not supported, ignoring ", Count, " target(s) at slot ", StartSlot);
   };
 
   void STDMETHODCALLTYPE
@@ -1813,10 +1873,15 @@ public:
   }
 
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
-    IMPLEMENT_ME
+    // Ignoring predication makes all subsequent draws execute unconditionally.
+    // That is the safe direction: it over-draws into cleared targets instead of
+    // dropping occluded-but-required geometry.
+    WARN("SetPredication: predication is not supported, draws will execute unconditionally");
   };
 
-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {
+    // Debug-only marker, nothing to encode.
+  };
 
   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
     // TODO: no-op for now
@@ -1999,7 +2064,13 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
-    IMPLEMENT_ME
+    // The copy itself is a plain whole-source buffer copy; the dependency
+    // ranges only order it against earlier UAV work, which this backend already
+    // serializes at encoder boundaries.
+    if (!pDstBuffer || !pSrcBuffer)
+      return;
+    auto SrcDesc = static_cast<MTLD3D12Resource *>(pSrcBuffer)->GetDesc();
+    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, SrcDesc.Width);
   }
 
   void STDMETHODCALLTYPE
@@ -2007,7 +2078,10 @@ public:
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
   ) {
-    IMPLEMENT_ME
+    if (!pDstBuffer || !pSrcBuffer)
+      return;
+    auto SrcDesc = static_cast<MTLD3D12Resource *>(pSrcBuffer)->GetDesc();
+    CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, SrcDesc.Width);
   }
 
   void STDMETHODCALLTYPE

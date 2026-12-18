@@ -667,8 +667,12 @@ public:
       break;
     }
     case D3D12_RTV_DIMENSION_TEXTURE2D: {
-      if (ViewDesc.Texture2D.PlaneSlice)
-        IMPLEMENT_ME
+      if (ViewDesc.Texture2D.PlaneSlice) {
+        // Only depth-stencil formats have planes and they cannot be render
+        // targets, so a non-zero plane slice is an invalid argument.
+        ERR("CreateRenderTargetView: non-zero PlaneSlice ", ViewDesc.Texture2D.PlaneSlice);
+        return E_INVALIDARG;
+      }
       view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
       view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -678,8 +682,10 @@ public:
       break;
     }
     case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
-      if (ViewDesc.Texture2DArray.PlaneSlice)
-        IMPLEMENT_ME
+      if (ViewDesc.Texture2DArray.PlaneSlice) {
+        ERR("CreateRenderTargetView: non-zero PlaneSlice ", ViewDesc.Texture2DArray.PlaneSlice);
+        return E_INVALIDARG;
+      }
       view_descriptor.type = WMTTextureType2DArray;
       view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
       view_descriptor.miplevelCount = 1;
@@ -840,7 +846,16 @@ public:
       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
   ) {
-    IMPLEMENT_ME
+    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED; report
+    // an empty tiling instead of aborting.
+    if (TotalTileCount)
+      *TotalTileCount = 0;
+    if (PackedMipInfo)
+      *PackedMipInfo = {};
+    if (StandardTitleShape)
+      *StandardTitleShape = {};
+    if (SubresourceTilingCount)
+      *SubresourceTilingCount = 0;
   };
 };
 

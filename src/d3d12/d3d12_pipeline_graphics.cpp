@@ -655,7 +655,11 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    IMPLEMENT_ME
+    // Only pipeline states created from a cached blob can return one; this
+    // backend never keeps the serialized form around.
+    if (blob)
+      *blob = nullptr;
+    return E_FAIL;
     return E_NOTIMPL;
   }
 

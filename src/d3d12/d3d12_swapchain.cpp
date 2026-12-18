@@ -141,6 +141,11 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   Rc<Presenter> presenter;
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  DXGI_RGBA background_color_ = {0.0f, 0.0f, 0.0f, 1.0f};
+  // Source size of 0x0 means "the whole surface", which is what the presenter
+  // always uses, so this only has to be reported back faithfully.
+  UINT source_width_ = 0;
+  UINT source_height_ = 0;
   float scale_factor = 1.0;
   HUDState hud;
   double init_refresh_rate_ = DBL_MAX;
@@ -741,42 +746,66 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
-    IMPLEMENT_ME;
+    // The swap chain is not created with a restricted output.
+    if (ppRestrictToOutput)
+      *ppRestrictToOutput = nullptr;
+    return E_INVALIDARG;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetBackgroundColor(const DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    if (!pColor)
+      return E_INVALIDARG;
+    background_color_ = *pColor;
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetBackgroundColor(DXGI_RGBA *pColor) final {
-    IMPLEMENT_ME;
+    if (!pColor)
+      return E_INVALIDARG;
+    *pColor = background_color_;
+    return S_OK;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   SetRotation(DXGI_MODE_ROTATION Rotation) final {
-    IMPLEMENT_ME;
+    // Rotation is owned by the window system here, only the identity is legal.
+    if (Rotation == DXGI_MODE_ROTATION_IDENTITY || Rotation == DXGI_MODE_ROTATION_UNSPECIFIED)
+      return S_OK;
+    ERR("SetRotation: unsupported rotation ", (UINT)Rotation);
+    return DXGI_ERROR_UNSUPPORTED;
   };
 
   HRESULT
   STDMETHODCALLTYPE
   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
-    IMPLEMENT_ME;
+    if (!pRotation)
+      return E_INVALIDARG;
+    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   SetSourceSize(UINT width, UINT height) override {
-    IMPLEMENT_ME
+    if (width > desc_.Width || height > desc_.Height) {
+      ERR("SetSourceSize: ", width, "x", height, " exceeds the swap chain size");
+      return E_INVALIDARG;
+    }
+    source_width_ = width;
+    source_height_ = height;
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetSourceSize(UINT *width, UINT *height) override {
-    IMPLEMENT_ME
+    if (!width || !height)
+      return E_INVALIDARG;
+    *width = source_width_ ? source_width_ : desc_.Width;
+    *height = source_height_ ? source_height_ : desc_.Height;
     return S_OK;
   };
 

@@ -1189,8 +1189,13 @@ public:
         } else {
           PlaneFormats[0] = pDesc->Format;
           PlaneBytesPerTexel[0] = FormatDesc.BytesPerTexel;
-          if (PlaneBytesPerTexel[0] == 0)
-            IMPLEMENT_ME
+          if (PlaneBytesPerTexel[0] == 0) {
+            // Format has no known texel size, so no footprint can be computed.
+            ERR("GetCopyableFootprints: unknown texel size for format ", pDesc->Format);
+            if (pTotalBytes)
+              *pTotalBytes = 0;
+            return;
+          }
         }
       }
 
@@ -1275,11 +1280,19 @@ public:
   };
 
   void STDMETHODCALLTYPE GetResourceTiling(
-      ID3D12Resource *pResource, UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo,
-      D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
-      D3D12_SUBRESOURCE_TILING *SubresourceTilings
+      ID3D12Resource *pResource, UINT *pTotalTileCount, D3D12_PACKED_MIP_INFO *pPackedMipInfo,
+      D3D12_TILE_SHAPE *pStandardTileShape, UINT *pNumSubresourceTilings, UINT FirstSubresourceTiling,
+      D3D12_SUBRESOURCE_TILING *pSubresourceTilings
   ) {
-    IMPLEMENT_ME
+    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED.
+    if (pTotalTileCount)
+      *pTotalTileCount = 0;
+    if (pPackedMipInfo)
+      *pPackedMipInfo = {};
+    if (pStandardTileShape)
+      *pStandardTileShape = {};
+    if (pNumSubresourceTilings)
+      *pNumSubresourceTilings = 0;
   };
 
   LUID *STDMETHODCALLTYPE

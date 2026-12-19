@@ -207,6 +207,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   EncoderType list_current_encoder_type_ = EncoderType::Null;
 
+  /**
+   * A barrier was recorded since the last work command.
+   *
+   * Every dxmt resource is allocated hazard-untracked, and Metal keeps render
+   * target contents in tile memory until the encoder ends. There is therefore
+   * exactly one place where a write becomes visible to a later read: an encoder
+   * boundary, where the queue's fence serializes the two sides. D3D12 code
+   * routinely writes a texture and reads it back inside what would be one Metal
+   * pass, so the pass has to be split; doing it lazily (on the next draw,
+   * dispatch or blit) keeps runs of back-to-back barriers free.
+   */
+  bool barrier_pending_ = false;
+
   /* state */
 
   Flags<DirtyState> dirty_state_;
@@ -307,6 +320,8 @@ public:
 
     rootsig_compute_ = nullptr;
     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+
+    barrier_pending_ = false;
 
     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
 
@@ -409,6 +424,21 @@ public:
       list_current_encoder_type_ = EncoderType::Null;
       allocator_->InvalidateCurrentPass();
     }
+  }
+
+  /**
+   * \brief Split the open pass if a barrier asked for it.
+   *
+   * Called right before the command that will observe what the barrier made
+   * visible, not at the barrier itself.
+   */
+  void
+  FlushBarrierPending() {
+    if (!barrier_pending_)
+      return;
+    barrier_pending_ = false;
+    if (list_current_encoder_type_ != EncoderType::Null)
+      EndCommandListPass();
   }
 
   template <typename EncoderDataType>
@@ -648,6 +678,7 @@ public:
 
   DrawCallStatus
   PreDraw(bool SkipResourceBinding = false) {
+    FlushBarrierPending();
     if (list_current_encoder_type_ != EncoderType::Render) {
 
       auto render = StartCommandListPass<RenderEncoderData>();
@@ -1075,6 +1106,7 @@ public:
 
   bool
   PreDispatch(bool SkipResourceBinding = false) {
+    FlushBarrierPending();
     if (list_current_encoder_type_ != EncoderType::Compute) {
       StartCommandListPass<ComputeEncoderData>();
       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
@@ -1131,6 +1163,7 @@ public:
 
   bool
   PreBlit() {
+    FlushBarrierPending();
     if (list_current_encoder_type_ != EncoderType::Blit) {
       StartCommandListPass<BlitEncoderData>();
     }
@@ -1584,8 +1617,35 @@ public:
   };
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
-    // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
-    // optimization hints later)
+    if (!barriers || !Count)
+      return;
+    /**
+     * A barrier carries no work of its own. What it does say is that the pass
+     * currently open can no longer treat its tile memory as the newest copy:
+     *
+     * - transition: the resource is about to be used in a different role, which
+     *   is exactly the "write here, read back there" pattern that needs the
+     *   encoder to close;
+     * - aliasing: the memory is reused, so whatever was written through the
+     *   previous resource has to land first;
+     * - UAV: two unordered accesses need an ordering point, and with untracked
+     *   resources the encoder boundary (plus its fence) is that point.
+     *
+     * The split is deferred to the next draw/dispatch/blit so that a run of
+     * barriers costs one split instead of one each.
+     */
+    for (unsigned i = 0; i < Count; i++) {
+      switch (barriers[i].Type) {
+      case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+      case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+      case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+        barrier_pending_ = true;
+        break;
+      default:
+        WARN("ResourceBarrier: unknown barrier type ", (unsigned)barriers[i].Type);
+        break;
+      }
+    }
   };
 
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
@@ -1687,7 +1747,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
     dirty_state_.set(DirtyState::ComputeRootArguments);
@@ -1697,7 +1757,7 @@ public:
   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
     dirty_state_.set(DirtyState::GraphicsRootArguments);
@@ -1706,7 +1766,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
     dst[DstOffset] = Data;
@@ -1717,7 +1777,7 @@ public:
   SetGraphicsRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
     dst[DstOffset] = Data;
@@ -1728,7 +1788,7 @@ public:
   SetComputeRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     auto src = reinterpret_cast<const uint32_t *>(pData);
     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
@@ -1742,7 +1802,7 @@ public:
   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     auto src = reinterpret_cast<const uint32_t *>(pData);
     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
@@ -1755,7 +1815,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::ComputeRootArguments);
@@ -1765,7 +1825,7 @@ public:
   SetGraphicsRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::GraphicsRootArguments);
@@ -1774,7 +1834,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::ComputeRootArguments);
@@ -1784,7 +1844,7 @@ public:
   SetGraphicsRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::GraphicsRootArguments);
@@ -1793,7 +1853,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_compute_)
       return;
-    if (Index > rootsig_compute_->ParameterSlots)
+    if (Index >= rootsig_compute_->ParameterSlots)
       return;
     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::ComputeRootArguments);
@@ -1803,7 +1863,7 @@ public:
   SetGraphicsRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (!rootsig_graphics_)
       return;
-    if (Index > rootsig_graphics_->ParameterSlots)
+    if (Index >= rootsig_graphics_->ParameterSlots)
       return;
     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
     dirty_state_.set(DirtyState::GraphicsRootArguments);
@@ -2871,6 +2931,12 @@ public:
     if (!BarrierGroupNum || !pBarrierGroups)
       return;
     EmitMemoryBarrier();
+    /* A texture group says the attachments are about to be read back, which only
+     * an encoder boundary can expose; same treatment as a legacy transition. */
+    for (uint32_t i = 0; i < BarrierGroupNum; i++) {
+      if (pBarrierGroups[i].Type != D3D12_BARRIER_TYPE_GLOBAL)
+        barrier_pending_ = true;
+    }
     // Enhanced barriers are reported as unsupported; the legacy resource state
     // transitions that the application issues separately remain authoritative.
     WARN("Barrier: enhanced barriers are not supported, ignoring ", BarrierGroupNum, " group(s)");

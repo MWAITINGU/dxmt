@@ -311,6 +311,67 @@ Metal 的 PSO 不能序列化成 D3D12 blob，所以库只缓存**活对象**：
 - 多个围栏时每个围栏各建一个手动重置事件，再由一个桥接线程 `WaitForMultipleObjects`（按 `D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY` 决定 ANY/ALL）后 `SetEvent` 到调用方的事件，最后关闭临时事件。
 - Metal 每个队列只有一个 fence，没有"多围栏合一"的等待对象，这个桥接是唯一可行的等价实现。
 
+### 3.6.3 P0/P1 面核对结果
+
+按"能不能跑起一个 DX12 游戏"逐项核对代码，结论如下（P0 = 不解决就起不来，P1 = 能起来但画面错）。
+
+**P0-1 交换链与 DXGI：已完整，无需改动**
+
+`MTLD3D12CommandQueueImpl` 直接实现 `IMTLSwapChainFactory`，所以 DXGI 不需要认识 `ID3D12CommandQueue`
+类型，而是对传入的 `pDevice` 做 QI——这是 dxmt d3d11/d3d12 共用交换链的做法。交换链本身到
+`IDXGISwapChain4`：`GetCurrentBackBufferIndex`、`ResizeBuffers1`（忽略 d3d12 的 per-buffer queue 参数）、
+`SetColorSpace1`/`SetHDRMetaData`、全屏进出、back buffer 是 `ID3D12Resource`。`SwapEffect` 不做校验，
+FLIP_DISCARD 直接接受。
+
+**P0-2 root signature：全 8 个 Set*Root* 已实现**
+
+descriptor table / root CBV / root SRV / root UAV / 32-bit constants（单个与批量）/ root signature 本身
+都在，写入 `rootarg_*_staging_` 的固定 qword 槽（`SlotQwordOffsets`），`EncodeRootArgument` 每次 draw 把
+整块 staging 拷进 GPU heap。static sampler 单独编码进 `SM50_BINDING_INDEX_STATIC_SAMPLERS`。
+
+本轮修掉的真实 bug：12 处 `Index > ParameterSlots` 应为 `>=`（`ParameterSlots` 是数量，不是最大索引），
+否则应用传最大合法索引时会越界读写 staging。
+
+**P0-3 descriptor heap → shader 访问：不需要 argument buffer**
+
+descriptor heap 本身就是 GPU-resident buffer，`GetGPUDescriptorHandleForHeapStart` 给的是这块 buffer 的
+VA。descriptor table 的基址（`BaseDescriptor.ptr`）直接写进 root argument 槽，shader 侧
+（`airconv` 的 rootsig binding）从这个 VA 内联索引 32 字节描述符。动态偏移天然成立，`SetDescriptorHeaps`
+因此是 no-op。这条路比 Metal argument buffer 更省：没有每 draw 重建 argbuf。
+
+**P1-4/P1-5 屏障：本轮的主要改动**
+
+原来 `ResourceBarrier` 是**空函数**（注释写着"强制全同步、忽略屏障"），能"不崩"靠的是每个 encoder
+边界都 `waitForFence(fence_)/updateFence(fence_)`。问题在于 Metal 把 render target 内容留在 tile memory
+里直到 encoder 结束，而 D3D12 代码经常在"同一个 pass"里写完再读回（RT → SRV → RT），忽略屏障就会读到
+旧内容。
+
+现在：transition / aliasing / UAV 三类屏障都置 `barrier_pending_`，在**下一个 draw/dispatch/blit 之前**
+拆 pass（`EndCommandListPass`），可见性由既有 fence 机制提供。延迟到工作命令才拆，是为了让连发的屏障
+只付一次拆分。`OMSetRenderTargets` 本来就无条件拆 pass，所以 RT 切换一直是安全的。enhanced `Barrier`
+（CL7）保持"发一条 coarse `memoryBarrier`"，本轮也让它拆 pass。
+
+**P1-6 ExecuteIndirect：已有完整实现**
+
+GPU 侧 compute resolver（`d3d12_command_signature.cpp`）+ Metal ICB，可选的 count buffer、动态 index
+buffer 参数、mesh 路径的 CPU 展开（`ExecuteIndirectMeshUnroll`）都在。
+
+**P1-7 多队列：已具备**
+
+每个 `MTLD3D12CommandQueue` 各自 `newCommandQueue` + residency set + fence + inflight command buffer
+池，所以 COPY/COMPUTE/DIRECT 三个队列本来就是独立 Metal 队列，可以真并发。
+
+**仍未做（写在明处的边界）**
+
+- **null descriptor table**：`SetGraphicsRootDescriptorTable(i, {})` 会把 0 写进槽位，shader 拿 0 VA 去
+  索引会 fault。D3D12 允许 null table（语义是"整张表都是 null"），需要一块零描述符页 + shader 侧判空，
+  属于 shader 后端改动，本轮没动。
+- **同一 encoder 内的 buffer RAW**：靠拆 pass 覆盖，代价是 GPU 侧的 tile memory 反复 load/store；真正的
+  优化是在 encoder 内对具体资源发 `memoryBarrierWithResource`，需要资源级 barrier 追踪。
+- **Metal heap 的真 aliasing**：`AliasingBarrier` 现在保证顺序（前一个使用完成），但没有用
+  `makeAliasingTexture`/`useHeap` 让 Metal 知道两块内存在同一 heap 上重叠。
+- `SetPredication`、tiled resources、mesh `DispatchMesh`、DXR 仍是桩。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

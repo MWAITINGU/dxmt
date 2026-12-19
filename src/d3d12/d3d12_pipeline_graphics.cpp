@@ -660,7 +660,6 @@ public:
     if (blob)
       *blob = nullptr;
     return E_FAIL;
-    return E_NOTIMPL;
   }
 
   virtual WMT::DepthStencilState

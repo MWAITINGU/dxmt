@@ -142,6 +142,12 @@ public:
   WMT::Reference<WMT::Buffer> query_heap;
   uint64_t query_heap_address;
   size_t query_count;
+  /**
+   * Backs `D3D12_QUERY_TYPE_TIMESTAMP`. Null when the device exposes no
+   * timestamp counter set, in which case timestamps read back as zero.
+   */
+  WMT::Reference<WMT::CounterSampleBuffer> counter_sample_buffer;
+  uint64_t counter_sample_buffer_handle = 0;
 };
 
 class MTLD3D12PipelineState : public ID3D12PipelineState {

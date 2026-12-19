@@ -789,6 +789,16 @@ public:
     return MTLDevice_registryID(handle);
   }
 
+  /**
+   * Sample the GPU/CPU clock pair. The CPU value is in the same clock the queue
+   * reports as its timestamp frequency.
+   */
+  void
+  sampleTimestamps(uint64_t &gpu_timestamp, uint64_t &cpu_timestamp) const {
+    MTLDevice_sampleTimestamps(handle, &gpu_timestamp, &cpu_timestamp);
+  }
+
+
   Reference<CommandQueue>
   newCommandQueue(uint64_t maxCommandBufferCount) {
     return Reference<CommandQueue>(MTLDevice_newCommandQueue(handle, maxCommandBufferCount));

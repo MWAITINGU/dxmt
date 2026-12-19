@@ -1331,3 +1331,16 @@ MTLTexture_getBytes(
   params.bytes_per_image = bytes_per_image;
   UNIX_CALL(145, &params);
 }
+
+WINEMETAL_API void
+MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *gpu_timestamp, uint64_t *cpu_timestamp) {
+  struct unixcall_mtldevice_sample_timestamps params;
+  params.device = device;
+  params.gpu_timestamp = 0;
+  params.cpu_timestamp = 0;
+  UNIX_CALL(146, &params);
+  if (gpu_timestamp)
+    *gpu_timestamp = params.gpu_timestamp;
+  if (cpu_timestamp)
+    *cpu_timestamp = params.cpu_timestamp;
+}

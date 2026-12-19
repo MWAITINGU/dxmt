@@ -891,6 +891,7 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandCopyTextureRegion,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -1052,6 +1053,29 @@ struct wmtcmd_blit_copy_texture {
   obj_handle_t dst;
 };
 
+/**
+ * \brief Sub-rectangle texture copy.
+ *
+ * Metal only offers region copies through the full
+ * `copyFromTexture:...sourceOrigin:sourceSize:toTexture:...destinationOrigin:`
+ * form, which is what `ResolveSubresourceRegion` needs when the source is not
+ * multisampled.
+ */
+struct wmtcmd_blit_copy_texture_region {
+  enum WMTBlitCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t src;
+  uint32_t src_slice;
+  uint32_t src_level;
+  struct WMTOrigin src_origin;
+  struct WMTSize src_size;
+  obj_handle_t dst;
+  uint32_t dst_slice;
+  uint32_t dst_level;
+  struct WMTOrigin dst_origin;
+};
+
 WINEMETAL_API void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
 enum WMTComputeCommandType : uint16_t {
@@ -1074,6 +1098,9 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandInsertDebugSignpost,
   WMTComputeCommandPushDebugGroup,
   WMTComputeCommandPopDebugGroup,
+  /* Timestamp sampling: the encoder writes one entry of the counter sample
+     buffer at the given index, in stream order. */
+  WMTComputeCommandSampleCounters,
 };
 
 struct wmtcmd_compute_nop {
@@ -1198,6 +1225,20 @@ struct wmtcmd_compute_executecommands {
  * one struct serves both decoders; `type` holds a WMTRenderCommandType or a
  * WMTComputeCommandType depending on the stream.
  */
+/**
+ * \brief Timestamp sampling command, shared by the render and compute streams.
+ *
+ * `type` holds a WMTRenderCommandType or a WMTComputeCommandType; both have the
+ * same underlying type and leading layout.
+ */
+struct wmtcmd_sample_counters {
+  uint16_t type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t sample_buffer;
+  uint32_t sample_index;
+};
+
 struct wmtcmd_debug_marker {
   uint16_t type;
   uint16_t reserved[3];
@@ -1260,6 +1301,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandInsertDebugSignpost,
   WMTRenderCommandPushDebugGroup,
   WMTRenderCommandPopDebugGroup,
+  WMTRenderCommandSampleCounters,
 };
 
 struct wmtcmd_render_nop {
@@ -2078,6 +2120,15 @@ struct WMTTileRenderPipelineInfo {
 WINEMETAL_API obj_handle_t MTLDevice_newTileRenderPipelineState(
     obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
 );
+
+/**
+ * \brief Sample the CPU/GPU clock pair.
+ *
+ * The CPU value is the host clock the GPU timestamps are comparable with, which
+ * is what `ID3D12CommandQueue::GetClockCalibration` has to report.
+ */
+WINEMETAL_API void
+MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *gpu_timestamp, uint64_t *cpu_timestamp);
 
 WINEMETAL_API obj_handle_t
 MTLDevice_newResidencySet(obj_handle_t device, uint64_t init_capacity, obj_handle_t *err_out);

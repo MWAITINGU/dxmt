@@ -178,6 +178,29 @@ desc = load(heap_base + idx)
 在时间线上位置略有偏移；`BeginEvent` 跨命令列表、或编码器在中途切换时，配对在编码器边界被截断——
 未关闭的组由解码端在编码器收尾时补 pop，多余的 pop 直接丢弃，不会中止命令缓冲区。
 
+### 3.4.2 查询、屏障与 bundle 的实装（2026-12-19，Tier1 + Tier2）
+
+这一轮把"能跑但不准"的几类 API 从 WARN/桩改成真实现，仍然全部走 Metal，不引入 Vulkan。
+
+| 能力 | 之前 | 现在 | 位置 |
+|---|---|---|---|
+| 时间戳查询 | `E_NOTIMPL` | `MTLCounterSampleBuffer` 时间戳采样 + `resolveCounterRange` 解析；`EndQuery(TIMESTAMP)` 在编码器上 `sampleCountersInBuffer` | `d3d12_command_list.cpp: EmitTimestampSample / FlushPendingTimestampSamples / EndQuery / ResolveQueryData`；`d3d12_query_heap.cpp` 槽位与采样缓冲 |
+| 时钟校准 | 假值 | `MTLDevice sampleTimestamps:` 直通；`GetTimestampFrequency = 1e9` | `winemetal_unix.c: _MTLDevice_sampleTimestamps`；`d3d12_command_queue.cpp: GetClockCalibration` |
+| 增强屏障 `Barrier()` | 纯 WARN | 每个屏障发一次粗粒度 `memoryBarrierWithScope`（资源/缓冲区取并集），仍保留一次性 WARN 说明未做细粒度 hazard 跟踪 | `d3d12_command_list.cpp: Barrier / EmitMemoryBarrier` |
+| `ExecuteBundle` | 直接丢弃 | 把 bundle 的 Render/Compute pass 拼到父 list 命令链尾部（`SpliceCommandHead`），无 PSO 或类型不符的 pass 跳过并计数；结束后作废图形 PSO / 根参数 / 顶点缓冲的脏状态 | `d3d12_command_list.cpp: SpliceCommandHead / ExecuteBundle` |
+| `ResolveSubresourceRegion` 单采样源 | 忽略区域整体 resolve | 走新的 blit 命令 `copyFromTexture:...sourceOrigin:sourceSize:toTexture:...`，支持 slice/level/偏移 | `winemetal.h: wmtcmd_blit_copy_texture_region`；`winemetal_unix.c` blit 解码器 |
+| 管线 `GetCachedBlob` | 尾部不可达 `return E_NOTIMPL` | 删除死代码，统一返回 `E_NOTIMPL` 一次 | `d3d12_pipeline_graphics.cpp` / `d3d12_pipeline_compute.cpp` |
+| 电源/驻留提示 | `E_NOTIMPL` | `SetStablePowerState` / `SetResidencyPriority` 返回 `S_OK`（Metal 无对应语义，纯提示） | `d3d12_device.cpp` |
+
+**已知限制（都写进代码注释，不要当成 bug）**
+
+1. `PIPELINE_STATISTICS` 仍填 0：`MTLCommonCounterSetStatistic` 需要 GPU 侧差分与 kernel 归约，本轮只保证"不崩、有确定值"。
+2. 时间戳按"`MTLCounterResultTimestamp` 单位 = 纳秒"假设，配合 `GetTimestampFrequency = 1e9`；没有运行时打印实测，换设备后需核对。
+3. `ResolveSubresourceRegion` 的 MSAA 源仍整体 resolve 后再裁，因为缺"跨提交存活的临时纹理"。
+4. 区域拷贝不做格式重解释：`Format` 与资源像素格式不一致时只 WARN，按资源格式复制。
+5. `SetPredication` 仍是 WARN 忽略：Metal 无条件渲染，要真正条件化必须在 GPU 上跑 runtime 编译的 compute（比较 + 参数改写）或 ICB 参数改写，成本远高于收益，暂不做。
+6. `ExecuteBundle` 只支持"bundle 内是纯图形或纯计算"的常见形态，且 bundle 里若改了根签名，父 list 的脏状态会被作废而不是精确恢复。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

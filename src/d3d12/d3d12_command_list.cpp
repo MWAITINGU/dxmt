@@ -248,6 +248,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   /* Markers issued before any encoder exists, replayed on encoder start. */
   std::vector<std::pair<DebugMarkerKind, std::string>> pending_debug_markers_;
 
+  /* Timestamp samples requested between passes, replayed on encoder start. */
+  std::vector<std::pair<uint64_t, uint32_t>> pending_timestamp_samples_;
+
+  /* Warn only once about pipeline statistics reporting zeros. */
+  bool warned_pipeline_statistics_ = false;
+
   VisibilityResultOffsetBumpState vro_state_;
   CommandListOcclusionQueryState occlusion_query_state_;
 
@@ -259,6 +265,7 @@ public:
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pending_debug_markers_.clear();
+    pending_timestamp_samples_.clear();
     pso_graphics_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
@@ -402,6 +409,7 @@ public:
     if (list_current_encoder_type_ == EncoderType::Render)
       vro_state_.beginEncoder();
     FlushPendingDebugMarkers();
+    FlushPendingTimestampSamples();
     return encoder;
   }
 
@@ -452,6 +460,101 @@ public:
       return;
     }
     pending_debug_markers_.emplace_back(kind, label ? std::string(label) : std::string());
+  }
+
+  /**
+   * \brief Link a foreign command chain onto the tail of this encoder's chain.
+   *
+   * Both chains live in command-allocator CPU heaps, which stay valid for as long
+   * as the owning allocator is not reset, so a bundle can be replayed by pointer
+   * instead of copying its commands.
+   */
+  static void
+  SpliceCommandHead(wmtcmd_base *&tail, void *head_ptr) {
+    if (!head_ptr)
+      return;
+    auto head = static_cast<wmtcmd_base *>(head_ptr);
+    tail->next.set(head);
+    auto node = head;
+    while (node->next.ptr)
+      node = static_cast<wmtcmd_base *>(node->next.ptr);
+    tail = node;
+  }
+
+  /**
+   * \brief Insert a conservative memory barrier into the open pass.
+   *
+   * Metal tracks hazards for resources created without
+   * `MTLResourceHazardTrackingModeUntracked`, so most D3D12 barriers are already
+   * implied. What is not implied is UAV visibility ordering across encoders, which
+   * is what this barrier covers: it is deliberately coarse (buffers + textures,
+   * all stages) because the fine-grained mapping is still unverified.
+   */
+  void
+  EmitMemoryBarrier() {
+    auto current = allocator_->encoder_current;
+    if (!current)
+      return;
+    const auto scope = (WMTBarrierScope)(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
+    if (current->type == EncoderType::Render) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = WMTRenderCommandMemoryBarrier;
+      cmd.scope = scope;
+      cmd.stages_before = (WMTRenderStages)(WMTRenderStagePreRaster | WMTRenderStageFragment);
+      cmd.stages_after = (WMTRenderStages)(WMTRenderStagePreRaster | WMTRenderStageFragment);
+    } else if (current->type == EncoderType::Compute) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = WMTComputeCommandMemoryBarrier;
+      cmd.scope = scope;
+    }
+  }
+
+  /**
+   * \brief Record a timestamp sample into the encoder stream.
+   *
+   * Metal samples counters from render and compute encoders only, so a sample
+   * requested while no pass is open is deferred to the next one: the value lands
+   * at the next pass boundary instead of exactly at the call site.
+   */
+  void
+  EmitTimestampSample(uint64_t sample_buffer, uint32_t index, bool allow_defer = true) {
+    if (!sample_buffer)
+      return;
+    auto current = allocator_->encoder_current;
+    EncoderType type = current ? current->type : EncoderType::Null;
+    if (type == EncoderType::Render) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_sample_counters>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = WMTRenderCommandSampleCounters;
+      cmd.sample_buffer = sample_buffer;
+      cmd.sample_index = index;
+      return;
+    }
+    if (type == EncoderType::Compute) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_sample_counters>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = WMTComputeCommandSampleCounters;
+      cmd.sample_buffer = sample_buffer;
+      cmd.sample_index = index;
+      return;
+    }
+    if (allow_defer)
+      pending_timestamp_samples_.emplace_back(sample_buffer, index);
+  }
+
+  void
+  FlushPendingTimestampSamples() {
+    if (pending_timestamp_samples_.empty())
+      return;
+    auto current = allocator_->encoder_current;
+    if (!current || (current->type != EncoderType::Render && current->type != EncoderType::Compute))
+      return;
+    auto pending = std::move(pending_timestamp_samples_);
+    pending_timestamp_samples_.clear();
+    for (auto &sample : pending)
+      EmitTimestampSample(sample.first, sample.second, false);
   }
 
   void
@@ -1440,11 +1543,69 @@ public:
   };
 
   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) {
-    // Bundles are recorded into a separate encoder array; replaying them would
-    // mean splicing that array into this list. Ignoring the bundle keeps the
-    // title running instead of aborting, but its draws are skipped, so this is
-    // visible as missing geometry rather than as a crash.
-    WARN("ExecuteBundle: bundles are not supported, skipping the recorded bundle");
+    if (!CommandList)
+      return;
+    auto bundle = static_cast<MTLD3D12GraphicsCommandListImpl *>(CommandList);
+    if (!bundle->allocator_ || bundle->encoder_count == std::numeric_limits<size_t>::max()) {
+      // Still recording (or never closed): replaying a half-written chain would
+      // link garbage into this list.
+      WARN("ExecuteBundle: the bundle is still being recorded, skipping it");
+      return;
+    }
+
+    unsigned spliced = 0, skipped = 0;
+    for (auto &pass : bundle->allocator_->encoder_lists_) {
+      if (pass.type == EncoderType::Render) {
+        /**
+        Bundles inherit the caller's render targets, so splice into the caller's
+        pass. When no pass is open yet, PreDraw() builds one from the state this
+        list currently has bound, which is exactly what the bundle expects.
+        */
+        if (!pso_graphics_) {
+          skipped++;
+          continue;
+        }
+        if (list_current_encoder_type_ != EncoderType::Render) {
+          if (PreDraw() == DrawCallStatus::Invalid) {
+            skipped++;
+            continue;
+          }
+        }
+        auto src = static_cast<RenderEncoderData *>(&pass);
+        auto dst = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        dst->use_visibility_result = dst->use_visibility_result || src->use_visibility_result;
+        SpliceCommandHead(dst->cmd_prepass_tail, src->cmd_prepass_head.next.ptr);
+        SpliceCommandHead(dst->cmd_tail, src->cmd_head.next.ptr);
+        spliced++;
+      } else if (pass.type == EncoderType::Compute) {
+        if (list_current_encoder_type_ != EncoderType::Compute) {
+          skipped++;
+          continue;
+        }
+        auto src = static_cast<ComputeEncoderData *>(&pass);
+        auto dst = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+        SpliceCommandHead(dst->cmd_tail, src->cmd_head.next.ptr);
+        spliced++;
+      } else if (pass.type == EncoderType::Blit) {
+        // A blit pass inside a bundle would have to be replayed between draws;
+        // the blit encoder is separate and cannot be interleaved here.
+        skipped++;
+      }
+    }
+
+    /**
+    Bundle state changes must not leak into the caller. The spliced commands do
+    carry their own PSO and binding commands, so invalidating the dirty flags makes
+    the next draw of this list re-emit its full state instead of assuming the
+    bundle left the pipeline untouched.
+    */
+    dirty_state_.set(DirtyState::GraphicsPipelineState);
+    dirty_state_.set(DirtyState::GraphicsRootArguments);
+    dirty_state_.set(DirtyState::VertexBuffer);
+
+    if (!spliced && skipped) {
+      WARN("ExecuteBundle: no recorded pass could be spliced (", skipped, " skipped)");
+    }
   };
 
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
@@ -1856,6 +2017,11 @@ public:
       }
       break;
     }
+    case D3D12_QUERY_TYPE_TIMESTAMP: {
+      // D3D12 records a timestamp at EndQuery only; BeginQuery is a no-op here
+      // and keeping it silent avoids aborting titles that call both.
+      break;
+    }
     default: {
       DEBUG("BeginQuery ", Type);
       break;
@@ -1872,6 +2038,11 @@ public:
         ERR("D3D12CommandList::EndQuery(): called without corresponding `BeginQuery()` at index ", Index);
         cmdlist_valid_ = false;
       }
+      break;
+    }
+    case D3D12_QUERY_TYPE_TIMESTAMP: {
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      EmitTimestampSample(heap->counter_sample_buffer_handle, Index);
       break;
     }
     default: {
@@ -1913,6 +2084,55 @@ public:
         cmd_cp.copy_length = sizeof(uint64_t);
       }
 
+      return;
+    }
+    if (Type == D3D12_QUERY_TYPE_TIMESTAMP) {
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      if (!PreBlit())
+        return;
+      auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
+      if (heap->counter_sample_buffer_handle) {
+        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_resolvecounters>();
+        cmd.type = WMTBlitCommandResolveCounters;
+        cmd.sample_buffer = heap->counter_sample_buffer_handle;
+        cmd.start = StartIndex;
+        cmd.len = QueryCount;
+        cmd.dst_buffer = Dst->buffer->current()->buffer();
+        cmd.dst_offset = AlignedDstBufferOffset;
+      } else {
+        // No timestamp counters on this device: hand back zeros instead of
+        // whatever the readback buffer happened to contain.
+        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+        cmd.type = WMTBlitCommandFillBuffer;
+        cmd.buffer = Dst->buffer->current()->buffer();
+        cmd.offset = AlignedDstBufferOffset;
+        cmd.length = sizeof(uint64_t) * QueryCount;
+        cmd.value = 0;
+      }
+      return;
+    }
+    if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS) {
+      /**
+      Metal exposes stage utilization through `MTLCommonCounterSetStatistic`, but
+      those samples are absolute values per pass boundary while D3D12 reports the
+      delta between BeginQuery and EndQuery over an arbitrary command range.
+      Differencing them needs a compute kernel on the GPU timeline, which does not
+      exist yet, so the slots are zeroed: tools read "no work" instead of stale
+      memory, and the gap is documented in docs/D3D12_ROADMAP.md.
+      */
+      if (!warned_pipeline_statistics_) {
+        WARN("ResolveQueryData: pipeline statistics are not computed yet, resolving to zero");
+        warned_pipeline_statistics_ = true;
+      }
+      if (!PreBlit())
+        return;
+      auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
+      auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+      cmd.type = WMTBlitCommandFillBuffer;
+      cmd.buffer = Dst->buffer->current()->buffer();
+      cmd.offset = AlignedDstBufferOffset;
+      cmd.length = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * QueryCount;
+      cmd.value = 0;
       return;
     }
     DEBUG("ResolveQueryData ", Type);
@@ -2198,11 +2418,83 @@ public:
     if (ResolveMode != D3D12_RESOLVE_MODE_AVERAGE) {
       WARN("ResolveSubresourceRegion: resolve mode ", ResolveMode, " is not supported, resolving average");
     }
-    if (pSrcRect || DstX || DstY) {
-      // Metal's multisample resolve always covers a full subresource.
-      WARN("ResolveSubresourceRegion: sub-region resolve is not supported, resolving the whole subresource");
+    auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
+    auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
+    if (!pSrc || !pDst || !pSrc->texture || !pDst->texture)
+      return;
+
+    const bool has_region = pSrcRect || DstX || DstY;
+    if (!has_region) {
+      ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+      return;
     }
-    ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+
+    if (pSrc->texture->sampleCount() > 1) {
+      /**
+      Metal's multisample resolve is a render pass store action covering the whole
+      resolve texture: there is no region entry point. Copying the destination away
+      and restoring the bands outside the rectangle would need a scratch texture
+      whose lifetime has to span the deferred submission, which the allocator does
+      not model yet. Resolve the whole subresource and say so.
+      */
+      WARN("ResolveSubresourceRegion: sub-region resolve of a multisampled source resolves the whole subresource");
+      ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+      return;
+    }
+
+    MTL_DXGI_FORMAT_DESC format_desc;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
+      ERR("ResolveSubresourceRegion: invalid format ", Format);
+      return;
+    }
+
+    const auto src_mips = pSrc->texture->miplevelCount();
+    const auto dst_mips = pDst->texture->miplevelCount();
+    const UINT SrcLevel = SrcSubresource % src_mips;
+    const UINT SrcSlice = SrcSubresource / src_mips;
+    const UINT DstLevel = DstSubresource % dst_mips;
+    const UINT DstSlice = DstSubresource / dst_mips;
+
+    D3D12_RECT rect;
+    if (pSrcRect) {
+      rect = *pSrcRect;
+    } else {
+      rect = D3D12_RECT{
+          0, 0, (LONG)std::max(pSrc->texture->width() >> SrcLevel, 1u),
+          (LONG)std::max(pSrc->texture->height() >> SrcLevel, 1u)
+      };
+    }
+    const LONG width = rect.right - rect.left;
+    const LONG height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+
+    /**
+    Copy from the allocation textures directly: Metal's region copy takes explicit
+    slice/level, so no per-call texture view is needed, and the allocation outlives
+    the deferred submission whereas a temporary view would not.
+    */
+    if (format_desc.PixelFormat != pSrc->texture->pixelFormat() ||
+        format_desc.PixelFormat != pDst->texture->pixelFormat()) {
+      WARN("ResolveSubresourceRegion: format reinterpretation is not supported, "
+           "copying with the resource format");
+    }
+
+    if (!PreBlit())
+      return;
+
+    auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_texture_region>();
+    cmd.type = WMTBlitCommandCopyTextureRegion;
+    cmd.src = pSrc->texture->current()->texture();
+    cmd.src_slice = SrcSlice;
+    cmd.src_level = SrcLevel;
+    cmd.src_origin = {(uint64_t)rect.left, (uint64_t)rect.top, 0};
+    cmd.src_size = {(uint64_t)width, (uint64_t)height, 1};
+    cmd.dst = pDst->texture->current()->texture();
+    cmd.dst_slice = DstSlice;
+    cmd.dst_level = DstLevel;
+    cmd.dst_origin = {(uint64_t)DstX, (uint64_t)DstY, 0};
   }
 
   void STDMETHODCALLTYPE
@@ -2378,6 +2670,16 @@ public:
 
   void STDMETHODCALLTYPE
   Barrier(UINT32 BarrierGroupNum, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    /**
+    Enhanced barriers are still reported as unsupported so titles keep issuing the
+    legacy transitions this backend understands, but a title that calls this anyway
+    must not lose ordering: every group collapses into one coarse memory barrier in
+    the open pass. Layout changes themselves are ignored because Metal textures do
+    not need them (each attachment sets its layout through the render pass).
+    */
+    if (!BarrierGroupNum || !pBarrierGroups)
+      return;
+    EmitMemoryBarrier();
     // Enhanced barriers are reported as unsupported; the legacy resource state
     // transitions that the application issues separately remain authoritative.
     WARN("Barrier: enhanced barriers are not supported, ignoring ", BarrierGroupNum, " group(s)");

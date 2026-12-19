@@ -787,6 +787,19 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
+    case WMTBlitCommandCopyTextureRegion: {
+      struct wmtcmd_blit_copy_texture_region *body = (struct wmtcmd_blit_copy_texture_region *)next;
+      [encoder copyFromTexture:(id<MTLTexture>)body->src
+                   sourceSlice:body->src_slice
+                   sourceLevel:body->src_level
+                  sourceOrigin:MTLOriginMake(body->src_origin.x, body->src_origin.y, body->src_origin.z)
+                    sourceSize:MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth)
+                     toTexture:(id<MTLTexture>)body->dst
+              destinationSlice:body->dst_slice
+              destinationLevel:body->dst_level
+             destinationOrigin:MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z)];
+      break;
+    }
     }
 
     next = next->next.ptr;
@@ -877,6 +890,14 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTComputeCommandSampleCounters: {
+      struct wmtcmd_sample_counters *body = (struct wmtcmd_sample_counters *)next;
+      if (body->sample_buffer)
+        [encoder sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)body->sample_buffer
+                         atSampleIndex:body->sample_index
+                           withBarrier:NO];
       break;
     }
     case WMTComputeCommandPushDebugGroup:
@@ -1020,6 +1041,14 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandSetDepthStencilState: {
       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      break;
+    }
+    case WMTRenderCommandSampleCounters: {
+      struct wmtcmd_sample_counters *body = (struct wmtcmd_sample_counters *)next;
+      if (body->sample_buffer)
+        [encoder sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)body->sample_buffer
+                         atSampleIndex:body->sample_index
+                           withBarrier:NO];
       break;
     }
     case WMTRenderCommandPushDebugGroup:
@@ -3028,6 +3057,16 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
 }
 
 static NTSTATUS
+_MTLDevice_sampleTimestamps(void *obj) {
+  struct unixcall_mtldevice_sample_timestamps *params = obj;
+  uint64_t cpu_timestamp = 0, gpu_timestamp = 0;
+  [(id<MTLDevice>)params->device sampleTimestamps:&cpu_timestamp gpuTimestamp:&gpu_timestamp];
+  params->cpu_timestamp = cpu_timestamp;
+  params->gpu_timestamp = gpu_timestamp;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLDevice_newResidencySet(void *obj) {
   struct unixcall_mtldevice_newresidencyset *params = obj;
   NSError *err = NULL;
@@ -3393,6 +3432,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_MTLDevice_sampleTimestamps,
 };
 
 #ifndef DXMT_NATIVE
@@ -3543,5 +3583,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_MTLDevice_sampleTimestamps,
 };
 #endif

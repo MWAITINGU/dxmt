@@ -435,15 +435,26 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   GetTimestampFrequency(UINT64 *pFrequency) {
-    // FIXME: stub
+    /**
+    Metal timestamps come from the device's clock, which `sampleTimestamps:` reports
+    in nanoseconds on Apple silicon. Declaring 1 GHz keeps GetClockCalibration and
+    the timestamp queries in the same unit as D3D12 expects, instead of the previous
+    placeholder frequency of 1 Hz.
+    */
     if (pFrequency)
-      *pFrequency = 1;
+      *pFrequency = 1000000000ull;
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   GetClockCalibration(UINT64 *gpu_timestamp, UINT64 *cpu_timestamp) {
-    return E_NOTIMPL;
+    if (!gpu_timestamp || !cpu_timestamp)
+      return E_POINTER;
+    uint64_t gpu = 0, cpu = 0;
+    device_->GetMTLDevice().sampleTimestamps(gpu, cpu);
+    *gpu_timestamp = gpu;
+    *cpu_timestamp = cpu;
+    return S_OK;
   };
 
   D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE

@@ -32,9 +32,35 @@ public:
     /**
     Two uint64_t are allocated for each occlusion query slot, one for binary occlusion.
     We need to store both numerical and binary value because we implement `ResolveQueryData` as a blit, where
-    `D3D12_QUERY_TYPE` actually matters
+    `D3D12_QUERY_TYPE` actually matters.
+
+    Pipeline statistics need the full eight-counter struct, and timestamp slots are
+    backed by a Metal counter sample buffer instead of the D3D side buffer.
     */
-    auto query_size = pDesc->Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION ? sizeof(uint64_t) * 2 : sizeof(uint64_t);
+    size_t query_size = sizeof(uint64_t);
+    switch (pDesc->Type) {
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      query_size = sizeof(uint64_t) * 2;
+      break;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP: {
+      /* GetClockCalibration/GetTimestampFrequency report nanoseconds, and the
+         timestamp counter set resolves to MTLCounterResultTimestamp, which is a
+         single uint64 per sample: the two agree on slot width. */
+      counter_sample_buffer = device_->GetMTLDevice().newCounterSampleBuffer(pDesc->Count, true);
+      if (!counter_sample_buffer) {
+        WARN("MTLD3D12QueryHeapImpl: device exposes no timestamp counter set, "
+             "timestamp queries will resolve to zero");
+      } else {
+        counter_sample_buffer_handle = (uint64_t)counter_sample_buffer.handle;
+      }
+      break;
+    }
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+      query_size = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+      break;
+    default:
+      break;
+    }
 
     WMTBufferInfo info;
     info.memory.set(nullptr);

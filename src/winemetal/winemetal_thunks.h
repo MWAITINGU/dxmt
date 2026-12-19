@@ -427,6 +427,12 @@ struct unixcall_mtlheap_newtexture {
   obj_handle_t ret;
 };
 
+struct unixcall_mtldevice_sample_timestamps {
+  obj_handle_t device;
+  uint64_t gpu_timestamp;
+  uint64_t cpu_timestamp;
+};
+
 struct unixcall_mtldevice_newicb {
   obj_handle_t device;
   struct WMTMemoryPointer info;

@@ -1440,7 +1440,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetStablePowerState(WINBOOL Enable) {
-    return E_NOTIMPL;
+    // Apple silicon has no fixed-clock mode; accepting the request keeps tools and
+    // profiling helpers that gate on it from bailing out.
+    if (Enable)
+      DEBUG("SetStablePowerState: fixed clocks are not exposed on this device, ignoring");
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -1488,7 +1492,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   SetResidencyPriority(UINT ObjectCount, ID3D12Pageable *const *pObjects, const D3D12_RESIDENCY_PRIORITY *pPriorities) {
-    return E_NOTIMPL;
+    /**
+    Metal residency sets are all-or-nothing membership without per-object priority,
+    and this backend keeps every created resource resident through the device-wide
+    residency set, so the requested priorities are already satisfied.
+    */
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE

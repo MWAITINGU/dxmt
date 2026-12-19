@@ -1,4 +1,5 @@
 #include <stdatomic.h>
+#include <string.h>
 #include <dlfcn.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
@@ -877,6 +878,27 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
                              withRange:NSMakeRange(body->location, body->length)];
       break;
     }
+    case WMTComputeCommandPushDebugGroup:
+    case WMTComputeCommandInsertDebugSignpost:
+    case WMTComputeCommandPopDebugGroup: {
+      struct wmtcmd_debug_marker *body = (struct wmtcmd_debug_marker *)next;
+      id<MTLCommandBuffer> cmdbuf = [(id<MTLCommandEncoder>)encoder commandBuffer];
+      if (body->type == WMTComputeCommandPopDebugGroup) {
+        [cmdbuf popDebugGroup];
+      } else {
+        @autoreleasepool {
+          NSString *label = [[NSString alloc] initWithBytes:body->label
+                                                     length:strnlen(body->label, WMT_DEBUG_MARKER_NAME_LENGTH)
+                                                   encoding:NSUTF8StringEncoding];
+          if (body->type == WMTComputeCommandPushDebugGroup)
+            [cmdbuf pushDebugGroup:label];
+          else
+            [cmdbuf insertDebugSignpost:label];
+          [label release];
+        }
+      }
+      break;
+    }
     }
 
     next = next->next.ptr;
@@ -986,6 +1008,27 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandSetDepthStencilState: {
       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      break;
+    }
+    case WMTRenderCommandPushDebugGroup:
+    case WMTRenderCommandInsertDebugSignpost:
+    case WMTRenderCommandPopDebugGroup: {
+      struct wmtcmd_debug_marker *body = (struct wmtcmd_debug_marker *)next;
+      id<MTLCommandBuffer> cmdbuf = [(id<MTLCommandEncoder>)encoder commandBuffer];
+      if (body->type == WMTRenderCommandPopDebugGroup) {
+        [cmdbuf popDebugGroup];
+      } else {
+        @autoreleasepool {
+          NSString *label = [[NSString alloc] initWithBytes:body->label
+                                                     length:strnlen(body->label, WMT_DEBUG_MARKER_NAME_LENGTH)
+                                                   encoding:NSUTF8StringEncoding];
+          if (body->type == WMTRenderCommandPushDebugGroup)
+            [cmdbuf pushDebugGroup:label];
+          else
+            [cmdbuf insertDebugSignpost:label];
+          [label release];
+        }
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactorAndStencilRef: {

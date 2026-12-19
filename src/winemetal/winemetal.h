@@ -1069,6 +1069,11 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandUpdateFence,
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
+  /* Debug markers: the label travels inline so the command stays POD and can
+     be replayed after the recording buffer has been handed to the queue. */
+  WMTComputeCommandInsertDebugSignpost,
+  WMTComputeCommandPushDebugGroup,
+  WMTComputeCommandPopDebugGroup,
 };
 
 struct wmtcmd_compute_nop {
@@ -1177,6 +1182,29 @@ struct wmtcmd_compute_executecommands {
   uint32_t length;
 };
 
+/**
+ * \brief Longest debug marker name carried inline by the command stream.
+ *
+ * PIX3 event names are short labels and the value has to be a compile time
+ * constant: the command struct is copied verbatim into the queue's recording
+ * buffers, so a pointer would outlive nothing. Longer names are truncated.
+ */
+#define WMT_DEBUG_MARKER_NAME_LENGTH 64
+
+/**
+ * \brief Marker command, shared by the render and compute command streams.
+ *
+ * The two enums have the same underlying type and the same leading layout, so
+ * one struct serves both decoders; `type` holds a WMTRenderCommandType or a
+ * WMTComputeCommandType depending on the stream.
+ */
+struct wmtcmd_debug_marker {
+  uint16_t type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  char label[WMT_DEBUG_MARKER_NAME_LENGTH];
+};
+
 WINEMETAL_API void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
 
 enum WMTRenderCommandType : uint16_t {
@@ -1229,6 +1257,9 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetBlendFactor,
   WMTRenderCommandSetStencilRef,
   WMTRenderCommandSetDepthStencilState,
+  WMTRenderCommandInsertDebugSignpost,
+  WMTRenderCommandPushDebugGroup,
+  WMTRenderCommandPopDebugGroup,
 };
 
 struct wmtcmd_render_nop {

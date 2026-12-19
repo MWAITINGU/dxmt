@@ -152,6 +152,31 @@ desc = load(heap_base + idx)
 - 间接绘制只能走 mesh ICB，`supportsFamily(Apple9)` 之外保留现有 CPU 逐条填充 fallback
 - 目前 `D3D12_MESH_SHADER_TIER_NOT_SUPPORTED` 保持不变，直到 `ExecuteIndirect` 的两条路径都在真实标题上验证过
 
+### 3.4.1 调试标记（PIX 事件）后端垂直切片（2026-12-19 已完成）
+
+这条链路此前是"前端空实现 + 后端无能力"：`ID3D12GraphicsCommandList::SetMarker` / `BeginEvent` /
+`EndEvent` 在 `src/d3d12/d3d12_command_list.cpp` 里只是 TODO，`winemetal.h` 里连一个标记命令都没有，
+所以在 PIX / RenderDoc 里抓到的帧无法和标题自己的绘制阶段对上。现在端到端打通：
+
+| 层 | 文件 | 内容 |
+| --- | --- | --- |
+| ABI | `src/winemetal/winemetal.h` | 渲染/计算两个命令枚举尾部各追加 `InsertDebugSignpost` / `PushDebugGroup` / `PopDebugGroup`；新增共享 POD `wmtcmd_debug_marker`（`type` + `next` + 内联 `char label[64]`） |
+| unix 解码 | `src/winemetal/unix/winemetal_unix.c` | 两个 `encodeCommands` 的 switch 各加三个 case，取 `[encoder commandBuffer]` 调 `pushDebugGroup:` / `popDebugGroup` / `insertDebugSignpost:`，标签用 `NSString initWithBytes:` 在局部 `@autoreleasepool` 里构造 |
+| 前端 | `src/d3d12/d3d12_command_list.cpp` | `EmitDebugMarkerCommand()` 按当前编码器类型写入渲染或计算命令流；`FlushPendingDebugMarkers()` 在 `StartCommandListPass()` 里补发此前排队的标记，`ResetState()` 清空 |
+
+三处设计取舍：
+
+1. **标签内联而不是传 `obj_handle_t`**。命令流是 POD，录制完成后由队列重放，句柄要额外管理生命周期；
+   代价是名字截断到 63 字节（`WMT_DEBUG_MARKER_NAME_LENGTH`），PIX3 的阶段名远短于此。
+2. **标记走渲染/计算命令流而不是命令缓冲区级接口**。dxmt 没有持有 `MTLCommandBuffer` 的命令列表，
+   编码器才是重放单位；`pushDebugGroup` 本身是命令缓冲区级 API，从编码器里调用语义等价。
+3. **没有编码器时排队**。标题常在第一次绘制之前就 `BeginEvent`，直接丢弃会让整组事件丢失；
+   排队到第一个渲染/计算 pass 再补发。若整份命令列表没有任何 pass，标记随之丢弃并 `WARN`。
+
+已知限制：以 blit pass（缓冲拷贝、查询解析）为主的命令列表里发出的标记会延迟到下一个渲染/计算 pass，
+在时间线上位置略有偏移；跨命令列表的 `BeginEvent`/`EndEvent` 不配对时，Metal 对多余的 `popDebugGroup`
+是忽略而非报错。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

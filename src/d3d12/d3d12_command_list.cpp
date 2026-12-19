@@ -21,6 +21,9 @@
 #include "com/com_pointer.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include <cstring>
+#include <string>
+#include <vector>
 
 namespace dxmt {
 
@@ -195,6 +198,11 @@ get_gs_vertex_count(D3D12_PRIMITIVE_TOPOLOGY primitive) {
 // `Graphics`CommandList is a really confusing name
 class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
 
+  /**
+   * \brief Marker kind, mirroring the three D3D12 entry points.
+   */
+  enum class DebugMarkerKind : uint8_t { Signpost, Push, Pop };
+
   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
 
   EncoderType list_current_encoder_type_ = EncoderType::Null;
@@ -237,6 +245,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   bool cmdlist_valid_ = true;
 
+  /* Markers issued before any encoder exists, replayed on encoder start. */
+  std::vector<std::pair<DebugMarkerKind, std::string>> pending_debug_markers_;
+
   VisibilityResultOffsetBumpState vro_state_;
   CommandListOcclusionQueryState occlusion_query_state_;
 
@@ -247,6 +258,7 @@ public:
 
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
+    pending_debug_markers_.clear();
     pso_graphics_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
@@ -389,7 +401,70 @@ public:
     list_current_encoder_type_ = encoder->type;
     if (list_current_encoder_type_ == EncoderType::Render)
       vro_state_.beginEncoder();
+    FlushPendingDebugMarkers();
     return encoder;
+  }
+
+  /**
+   * \brief Append a debug marker to the command stream.
+   *
+   * Markers live on the Metal command buffer, not on an encoder, but the
+   * command list has no command buffer of its own: recording is replayed by the
+   * queue when the list is submitted. The marker therefore has to travel in one
+   * of the encoder streams. If no render or compute encoder is open yet the
+   * marker is queued and replayed as soon as one starts, which is what an
+   * application expects from `BeginEvent` issued before its first draw.
+   */
+  void
+  EmitDebugMarkerCommand(DebugMarkerKind kind, const char *label, bool allow_defer) {
+    auto current = allocator_->encoder_current;
+    EncoderType type = current ? current->type : EncoderType::Null;
+    if (type == EncoderType::Render) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_debug_marker>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = kind == DebugMarkerKind::Signpost   ? WMTRenderCommandInsertDebugSignpost
+                 : kind == DebugMarkerKind::Push     ? WMTRenderCommandPushDebugGroup
+                                                     : WMTRenderCommandPopDebugGroup;
+      if (label) {
+        size_t length = ::strlen(label);
+        if (length >= sizeof(cmd.label))
+          length = sizeof(cmd.label) - 1;
+        ::memcpy(cmd.label, label, length);
+      }
+      return;
+    }
+    if (type == EncoderType::Compute) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_debug_marker>();
+      ::memset(&cmd, 0, sizeof(cmd));
+      cmd.type = kind == DebugMarkerKind::Signpost  ? WMTComputeCommandInsertDebugSignpost
+                 : kind == DebugMarkerKind::Push    ? WMTComputeCommandPushDebugGroup
+                                                    : WMTComputeCommandPopDebugGroup;
+      if (label) {
+        size_t length = ::strlen(label);
+        if (length >= sizeof(cmd.label))
+          length = sizeof(cmd.label) - 1;
+        ::memcpy(cmd.label, label, length);
+      }
+      return;
+    }
+    if (!allow_defer) {
+      WARN("debug marker dropped: no render or compute encoder is recording");
+      return;
+    }
+    pending_debug_markers_.emplace_back(kind, label ? std::string(label) : std::string());
+  }
+
+  void
+  FlushPendingDebugMarkers() {
+    if (pending_debug_markers_.empty())
+      return;
+    auto current = allocator_->encoder_current;
+    if (!current || (current->type != EncoderType::Render && current->type != EncoderType::Compute))
+      return;
+    auto pending = std::move(pending_debug_markers_);
+    pending_debug_markers_.clear();
+    for (auto &marker : pending)
+      EmitDebugMarkerCommand(marker.first, marker.second.c_str(), false);
   }
 
   std::tuple<uint64_t, uint64_t>
@@ -1880,15 +1955,34 @@ public:
   };
 
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {
-    // Debug-only marker, nothing to encode.
+    // D3D12 legacy markers carry a null-terminated ANSI string.
+    char label[WMT_DEBUG_MARKER_NAME_LENGTH] = {};
+    if (data && size) {
+      size_t length = ::strnlen(static_cast<const char *>(data), size);
+      if (length >= sizeof(label))
+        length = sizeof(label) - 1;
+      ::memcpy(label, data, length);
+    }
+    EmitDebugMarkerCommand(DebugMarkerKind::Signpost, label, true);
   };
 
   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
-    // TODO: no-op for now
+    char label[WMT_DEBUG_MARKER_NAME_LENGTH] = {};
+    if (data && size) {
+      size_t length = ::strnlen(static_cast<const char *>(data), size);
+      if (length >= sizeof(label))
+        length = sizeof(label) - 1;
+      ::memcpy(label, data, length);
+    }
+    // The rail is unbalanced across command lists by design (BeginEvent on one
+    // list, EndEvent on another), so each pair is pushed and popped on the
+    // Metal command buffer of whichever queue encodes it: unbalanced pops are
+    // ignored by Metal rather than fatal.
+    EmitDebugMarkerCommand(DebugMarkerKind::Push, label, true);
   };
 
   void STDMETHODCALLTYPE EndEvent() {
-    // TODO: no-op for now
+    EmitDebugMarkerCommand(DebugMarkerKind::Pop, nullptr, true);
   };
 
   void STDMETHODCALLTYPE ExecuteIndirect(

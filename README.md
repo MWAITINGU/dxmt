@@ -86,6 +86,7 @@ meson compile -C build
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-19 | 运行时 smoke test 落地（`tests/d3d12/dx12_smoke.cpp`，10 个无窗口用例，PASS/FAIL/SKIP 三态，退出码=失败数）；调研笔记落档 `docs/RESEARCH-NOTES.md`（MoltenVK / vkd3d-proton / DXVK / 自家 d3d11 五路对照） |
 | 2026-12-19 | 计数器采样改为按能力分支（Apple 用 pass 边界 + 强制拆 pass，render 用分阶段索引）；共享句柄与内存内 PSO 库；`BeginRenderPass` 的 DISCARD 落成 Metal `dontCare`；多围栏等待真实现 |
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
 | 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |

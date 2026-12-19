@@ -1,0 +1,6 @@
+lib_d3d12 = cpp.find_library('d3d12')
+lib_d3dcompiler = cpp.find_library('d3dcompiler_47')
+
+executable('dx12_smoke', ['dx12_smoke.cpp'],
+  dependencies: [ lib_d3d12, lib_d3dcompiler ]
+)

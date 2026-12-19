@@ -1,3 +1,94 @@
+# 本 Fork 的定位：D3D12 拓展，仅在 Apple M4 上调试，未做游戏实测
+
+本仓库是 [3Shain/dxmt](https://github.com/3Shain/dxmt) 的个人 fork，工作分支基于上游 main `ca4f7fb`。
+它只做一件事：把树内本来处于实验状态的 D3D12 后端往前推，尽量接近 D3DMetal 的能力面。
+
+**工作分支**：`local/d3d12-caps-debug`（D3D12 改动只在这条分支上）　·　**同一份声明**：`docs/FORK-D3D12-NOTICE.md`
+
+`main` 跟随上游最新（当前 `f9bff57`），在它之上只多出本声明与那份文档。
+
+## 三条前提（请先读完再评估任何结论）
+
+1. **只针对 Apple M4 调试。** 查询/计数器/采样路径是按本机实测到的 Metal 能力写的。
+   没有在 Intel Mac、AMD Mac、M1–M3、A 系列上验证过；换机器后行为可能完全不同。
+2. **没有做过游戏实测。** 目前的验证只到编译级：
+   - arm64ec 交叉构建通过（`.github/workflows/local-d3d12-build.yml`，产物 `d3d12-arm64ec`）
+   - 改动涉及的翻译单元逐个用 mingw 编译通过
+   - `src/dxmt/dxmt_command.metal` 用 `xcrun metal` 编译通过
+   
+   **没有任何真实游戏或 D3D12 样例在本分支上运行过**，因此运行时正确性、性能、稳定性全部未知。
+   本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
+3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
+
+另外，本仓库 `AGENTS.md` 规定不得用 AI 生成代码向上游提交贡献。**本分支的改动不会以 PR 形式推给上游**，
+它的价值是作为设计参考由维护者人工判断（技术结论整理在 `docs/D3D12_ROADMAP.md`）。
+
+## M4 实测到的那条硬边界
+
+本机（Apple M4）ObjC 探针结果：
+
+| 能力 | 结果 |
+|---|---|
+| `MTLCounterSamplingPointAtStageBoundary` | **YES** |
+| `MTLCounterSamplingPointAtDrawBoundary` | NO |
+| `MTLCounterSamplingPointAtDispatchBoundary` | NO |
+| `MTLCounterSamplingPointAtBlitBoundary` | NO |
+| `device.counterSets` | 只有 `timestamp`，**没有 `statistic`** |
+
+由此决定的设计（细节见 `docs/D3D12_ROADMAP.md` §3.4.3）：
+
+- 时间戳查询只能在 **pass 边界**落地，因此每个时间戳查询会结束当前 pass，代价是 pass 切分与状态重发；
+- render pass 的边界索引是**分阶段**的（`startOfVertexSampleIndex` / `endOfFragmentSampleIndex`），
+  compute/blit 才是编码器级索引；
+- `PIPELINE_STATISTICS` 在 Apple Silicon 上**必然为 0**，代码里保留了完整 GPU 解析链但拿不到真值。
+
+## 已实现的范围（相对上游 `ca4f7fb`）
+
+| 方面 | 内容 |
+|---|---|
+| 接口面 | `ID3D12Device` 到 Device10，`ID3D12GraphicsCommandList` 到 CL7 |
+| 特性查询 | 38 个 `CheckFeatureSupport` 能力项（上游 18 个），格式查询走真实 Metal 格式表 |
+| 创建入口 | `CreateCommandList1`、`CreateCommittedResource1/2/3`、`CreateHeap1`、`CreateReservedResource(1)`、`CreatePlacedResource2`、lifetime tracker、shader cache session |
+| 能力标志 | `OPTIONS1.WaveOps = TRUE`（airconv 已支持 SM6.0 wave），`ResourceBindingTier = TIER_3` |
+| 命令面 | 渲染通道、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
+| 查询与调试 | 时间戳真实现（边界采样 + `resolveCounters`）、流水线统计解析链、PIX 调试标记端到端 |
+| 新 API | 进程内共享句柄、内存内 PSO 缓存库 |
+| 构建 | arm64ec 交叉构建可从 CI 稳定产出 `d3d12.dll` |
+
+## 仍是桩，明确不支持
+
+DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader（`DispatchMesh`）、
+`SetPredication`、tiled resources（`CopyTiles` / `GetResourceTiling`）、meta command、
+protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`、
+`SetEventOnMultipleFenceCompletion`、`Evict`（目前返回 `E_NOTIMPL`，语义上应为 `S_OK`）。
+
+跨进程共享句柄、PSO 磁盘缓存同样不支持：Metal 资源与 PSO 二进制无法按 D3D12 的方式序列化。
+
+## 怎么构建
+
+`enable_d3d12` 在上游默认是 `false`，本分支没有改这个默认值：
+
+```bash
+meson setup build \
+  --cross-file build-arm64ec.txt \
+  -Denable_d3d12=true \
+  -Dnative_llvm_path="$(brew --prefix llvm)" \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --buildtype debugoptimized
+meson compile -C build
+```
+
+交叉工具链（llvm-mingw 20260908 + wine 11.2 头文件/导入库）的获取步骤见
+`.github/workflows/local-d3d12-build.yml`；本机还需要 Xcode beta 提供的 Metal 工具链
+（`xcrun --find metal` 必须能解析）。
+
+## 结论
+
+这是一个**只在一台 M4 上、只做过编译验证**的 D3D12 能力拓展实验。它可以用来说明"DXMT 侧哪些
+D3D12 能力是可达的、代价是什么"，不能用来证明"某个游戏能跑"。
+
+---
+
 # DXMT
 
 A Metal-based translation layer for Direct3D 11 and 10 which allows running 3D applications on macOS using Wine.

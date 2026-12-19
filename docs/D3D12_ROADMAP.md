@@ -93,7 +93,9 @@
 
 至此 `D3D12_FEATURE` 枚举在 `mingw-w64 14` 头文件里的 38 个值只有 `D3D12_FEATURE_VIDEO_*` 系列（值 20~23）与 `QUERY_META_COMMAND` 仍走失败路径，前者是视频解码能力、后者是有意返回 `E_INVALIDARG`（无元命令实现）。
 
-**编译验证状态**：本机的 `mingw-w64 16.2`（`x86_64-w64-mingw32-g++`，头文件带 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 全量声明）已能把 `src/d3d12` 全部 21 个翻译单元编成目标文件（`-c -O1`，21/21 成功），这是本分支第一次拿到真实的编译结果。Wine 的 `wine-11.2` 安装树（`aarch64-windows` 静态库 + `winebuild`）也已就位，arm64ec 目标的完整链接需要在有 GitHub Actions runner 的环境里跑通（见 `.github/workflows/local-d3d12-build.yml`）。
+**编译验证状态（2026-12-19 已闭环）**：GitHub Actions 的 `local d3d12 build` 已经在 commit `822027d` 上跑通全流程（checkout → 拉 llvm-mingw 20260908 + wine-11.2 → `brew install llvm@15` → `meson setup --cross-file build-arm64ec.txt -Denable_d3d12=true` → `meson compile`），产物 `d3d12.dll` 为 **PE32+ Aarch64**、38.5MB（debugoptimized + 符号），workflow 里 195 个目标全部成功。这是这个分支第一次真正链接出 d3d12 模块；之前只到"编成 .o"。
+
+本机的 `mingw-w64 16.2`（`x86_64-w64-mingw32-g++`，头文件带 `ID3D12Device10` / `ID3D12GraphicsCommandList7` 全量声明）已能把 `src/d3d12` 全部 21 个翻译单元编成目标文件（`-c -O1`，21/21 成功），这是本分支第一次拿到真实的编译结果。Wine 的 `wine-11.2` 安装树（`aarch64-windows` 静态库 + `winebuild`）也已就位，arm64ec 目标的完整链接由 `.github/workflows/local-d3d12-build.yml` 负责，`docs/**` 与 `*.md` 的改动不会触发重建。
 
 
 ### 3.2 wave intrinsics 映射

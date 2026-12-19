@@ -33,8 +33,13 @@ jobs:
           tar -xJf llvm.tar.xz -C toolchains/llvm-mingw --strip-components=1
           curl -fL --retry 3 -o wine.tar.gz \
             "https://github.com/3Shain/wine/releases/download/${WINE_ARM64EC_VERSION}/${WINE_ARM64EC_VERSION}.tar.gz"
-          mkdir -p toolchains/wine
-          tar -xzf wine.tar.gz -C toolchains/wine --strip-components=1
+          # The tarball's members are ./wine-11.2/..., and bsdtar does not count
+          # the leading ./ as a component, so --strip-components=1 leaves the
+          # wrapper directory in place. Extract and rename instead.
+          tar -xzf wine.tar.gz -C toolchains
+          rm -rf toolchains/wine
+          mv toolchains/wine-11.2 toolchains/wine
+          test -f toolchains/wine/lib/wine/aarch64-windows/libwinecrt0.a
           toolchains/llvm-mingw/bin/arm64ec-w64-mingw32-gcc --version | head -1
 
       - name: Install host llvm + meson

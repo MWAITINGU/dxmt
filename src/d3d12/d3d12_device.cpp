@@ -26,8 +26,10 @@
 #include "ftl.hpp"
 #include "log/log.hpp"
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
@@ -1607,7 +1609,49 @@ public:
       ID3D12Fence *const *pFences, const UINT64 *pValues, UINT FenceCount, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
       HANDLE hEvent
   ) {
-    return E_NOTIMPL;
+    if (!hEvent || !pFences || !pValues || !FenceCount)
+      return E_INVALIDARG;
+
+    if (FenceCount == 1)
+      return pFences[0]->SetEventOnCompletion(pValues[0], hEvent);
+
+    /**
+    D3D12 waits on several fences at once; Metal has one fence per command queue and
+    no combined wait. Each fence therefore gets its own manual-reset event, and a
+    helper thread bridges them onto the caller's event. The wait cannot be expressed
+    in terms of the caller's handle directly because the number of waits is only
+    known at call time and `WaitForMultipleObjects` needs a fixed array it does not own.
+    */
+    auto events = std::make_unique<HANDLE[]>(FenceCount);
+    for (UINT i = 0; i < FenceCount; i++) {
+      events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!events[i]) {
+        for (UINT j = 0; j < i; j++)
+          CloseHandle(events[j]);
+        return E_FAIL;
+      }
+    }
+
+    for (UINT i = 0; i < FenceCount; i++) {
+      auto hr = pFences[i]->SetEventOnCompletion(pValues[i], events[i]);
+      if (FAILED(hr)) {
+        for (UINT j = 0; j < FenceCount; j++)
+          CloseHandle(events[j]);
+        return hr;
+      }
+    }
+
+    BOOL wait_all = (Flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY) ? FALSE : TRUE;
+    std::thread(
+        [events = std::move(events), FenceCount, wait_all, hEvent]() {
+          auto result = WaitForMultipleObjects(FenceCount, events.get(), wait_all, INFINITE);
+          if (result != WAIT_FAILED)
+            SetEvent(hEvent);
+          for (UINT i = 0; i < FenceCount; i++)
+            CloseHandle(events[i]);
+        }
+    ).detach();
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE

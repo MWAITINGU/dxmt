@@ -222,6 +222,15 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
   D3D12_CPU_DESCRIPTOR_HANDLE dsv;
 
+  /**
+  `BeginRenderPass` states per attachment whether the contents may be thrown away
+  when the pass ends. Metal expresses that as a store action, which is only known
+  for certain once `EndRenderPass` is reached, so the flags are kept here and
+  applied to the encoder that is still open at that point.
+  */
+  uint8_t render_pass_discard_rtv_mask = 0;
+  bool render_pass_discard_dsv = false;
+
   D3D12_PRIMITIVE_TOPOLOGY topology_;
 
   UINT num_viewports;
@@ -300,6 +309,9 @@ public:
     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
 
     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
+
+    render_pass_discard_rtv_mask = 0;
+    render_pass_discard_dsv = false;
 
     index_buffer_address = 0;
     index_buffer = {};
@@ -2726,13 +2738,54 @@ public:
     }
 
     num_rtvs = NumRenderTargets;
-    for (unsigned i = 0; i < NumRenderTargets; i++)
+    render_pass_discard_rtv_mask = 0;
+    for (unsigned i = 0; i < NumRenderTargets; i++) {
       rtvs[i] = pRenderTargets[i].cpuDescriptor;
+      if (pRenderTargets[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD)
+        render_pass_discard_rtv_mask |= (uint8_t)(1u << i);
+    }
     dsv = pDepthStencil ? pDepthStencil->cpuDescriptor : D3D12_CPU_DESCRIPTOR_HANDLE();
+
+    render_pass_discard_dsv = false;
+    if (pDepthStencil) {
+      if (pDepthStencil->DepthEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD)
+        render_pass_discard_dsv = true;
+      if (pDepthStencil->StencilEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD)
+        render_pass_discard_dsv = true;
+    }
   }
 
   void STDMETHODCALLTYPE
   EndRenderPass() {
+    /**
+    Reaching here is the last chance to honour `D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD`:
+    the pass an application opened may have been split into several Metal passes by
+    barriers, and only the final one may drop its contents. Earlier passes must keep
+    storing, because the later ones load from them.
+
+    A colour attachment that resolves has to store: Metal rejects a resolve whose
+    source uses the dont-care store action.
+    */
+    auto encoder = allocator_->encoder_current;
+    if (encoder && encoder->type == EncoderType::Render) {
+      auto render = static_cast<RenderEncoderData *>(encoder);
+      for (unsigned i = 0; i < 8; i++) {
+        if (!(render_pass_discard_rtv_mask & (1u << i)))
+          continue;
+        auto &rt = render->colors[i];
+        if (!rt.attachment || rt.resolve_attachment)
+          continue;
+        rt.store_action = WMTStoreActionDontCare;
+      }
+      if (render_pass_discard_dsv) {
+        if (render->depth.attachment)
+          render->depth.store_action = WMTStoreActionDontCare;
+        if (render->stencil.attachment)
+          render->stencil.store_action = WMTStoreActionDontCare;
+      }
+    }
+    render_pass_discard_rtv_mask = 0;
+    render_pass_discard_dsv = false;
     EndCommandListPass();
   }
 

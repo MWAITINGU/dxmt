@@ -50,8 +50,9 @@
 | 特性查询 | 38 个 `CheckFeatureSupport` 能力项（上游 18 个），格式查询走真实 Metal 格式表 |
 | 创建入口 | `CreateCommandList1`、`CreateCommittedResource1/2/3`、`CreateHeap1`、`CreateReservedResource(1)`、`CreatePlacedResource2`、lifetime tracker、shader cache session |
 | 能力标志 | `OPTIONS1.WaveOps = TRUE`（airconv 已支持 SM6.0 wave），`ResourceBindingTier = TIER_3` |
-| 命令面 | 渲染通道、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
+| 命令面 | 渲染通道（含 `ENDING_ACCESS_TYPE_DISCARD` → Metal `dontCare` 存储动作）、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
 | 查询与调试 | 时间戳真实现（边界采样 + `resolveCounters`）、流水线统计解析链、PIX 调试标记端到端 |
+| 同步 | 多围栏等待 `SetEventOnMultipleFenceCompletion`（每围栏一个临时事件 + 桥接线程，支持 ALL/ANY） |
 | 新 API | 进程内共享句柄、内存内 PSO 缓存库 |
 | 构建 | arm64ec 交叉构建可从 CI 稳定产出 `d3d12.dll` |
 
@@ -59,8 +60,7 @@
 
 DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader（`DispatchMesh`）、
 `SetPredication`、tiled resources（`CopyTiles` / `GetResourceTiling`）、meta command、
-protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`、
-`SetEventOnMultipleFenceCompletion`、`Evict`（目前返回 `E_NOTIMPL`，语义上应为 `S_OK`）。
+protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
 
 跨进程共享句柄、PSO 磁盘缓存同样不支持：Metal 资源与 PSO 二进制无法按 D3D12 的方式序列化。
 
@@ -81,6 +81,14 @@ meson compile -C build
 交叉工具链（llvm-mingw 20260908 + wine 11.2 头文件/导入库）的获取步骤见
 `.github/workflows/local-d3d12-build.yml`；本机还需要 Xcode beta 提供的 Metal 工具链
 （`xcrun --find metal` 必须能解析）。
+
+## 进度记录
+
+| 日期 | 内容 |
+|---|---|
+| 2026-12-19 | 计数器采样改为按能力分支（Apple 用 pass 边界 + 强制拆 pass，render 用分阶段索引）；共享句柄与内存内 PSO 库；`BeginRenderPass` 的 DISCARD 落成 Metal `dontCare`；多围栏等待真实现 |
+| 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
+| 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |
 
 ## 结论
 

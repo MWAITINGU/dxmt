@@ -265,6 +265,23 @@ Metal 的 PSO 不能序列化成 D3D12 blob，所以库只缓存**活对象**：
 - `GetSerializedSize` / `Serialize` 只写一个带 magic 的头部；把这个 blob 重新喂给 `CreatePipelineLibrary` 会得到一个空库，未命中的 `Load*` 返回 `E_INVALIDARG`（等于 cache miss，应用回退到从描述创建）。
 - 因此**磁盘缓存不生效**，每次进程启动都要重新编译着色器。要真正做到这一点需要把 Metal 二进制归档序列化，属于独立项目。
 
+### 3.6.1 render pass 的存储动作与多围栏等待
+
+两处 D3D12 语义在 Metal 侧有直接对应物，之前是忽略的：
+
+**`D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD` → `MTLStoreActionDontCare`**
+
+- `BeginRenderPass` 记录每个附件是否可丢弃（`render_pass_discard_rtv_mask` / `render_pass_discard_dsv`）；
+- `EndRenderPass` 时只在**当前仍打开的那个编码器**上把 store action 改成 dontCare —— 因为一个 D3D12 pass 可能被屏障拆成多个 Metal pass，中间的 pass 必须保留内容（后面的 pass 要 load）；
+- 带 resolve 的彩色附件仍用 store：Metal 不允许 resolve 源使用 dont-care。
+- 收益是 Apple Silicon 上省掉 tile memory 回写，属于真实带宽收益，不是语义装饰。
+
+**`SetEventOnMultipleFenceCompletion`**
+
+- 单个围栏直接转发到 `ID3D12Fence::SetEventOnCompletion`；
+- 多个围栏时每个围栏各建一个手动重置事件，再由一个桥接线程 `WaitForMultipleObjects`（按 `D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY` 决定 ANY/ALL）后 `SetEvent` 到调用方的事件，最后关闭临时事件。
+- Metal 每个队列只有一个 fence，没有"多围栏合一"的等待对象，这个桥接是唯一可行的等价实现。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

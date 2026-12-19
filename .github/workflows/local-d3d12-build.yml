@@ -79,6 +79,7 @@ jobs:
           # imports it, so the d3d12 folder alone cannot run.
           path: |
             build/src/d3d12/**
+            build/src/dxgi/**
             build/src/winemetal/**
             build/tests/d3d12/**
             build/meson-logs/**

@@ -243,6 +243,28 @@ desc = load(heap_base + idx)
 - 同一 pass 内连续两个查询会被折叠成该 pass 的 start/end 两个样本，中间点无法区分。
 - `fragmentsPassed` 目前没有映射到任何 D3D12 字段（D3D12 无对应项）。
 
+### 3.6 共享句柄与 PSO 缓存（D 档，仅进程内）
+
+D3DMetal 里这两块是真实现，DXMT 侧只能做到"进程内等价"：
+
+**`CreateSharedHandle` / `OpenSharedHandle` / `OpenSharedHandleByName`**
+
+Metal 资源无法像 D3D12 那样跨进程移交，但实际调用场景绝大部分是**同一进程内拿第二个引用**（D3D11On12 互操作、引擎把交换链图像分享给第二个 device）。实现方式：
+
+- 设备维护一张进程级表，`CreateSharedHandle` 把对象（resource / heap / fence）的强引用存进表，回一个**合成 handle**；
+- 合成 handle 高位带 magic（`0xD3D1` 前缀），低位是表内 token。这样即使应用误调 `CloseHandle`，也不会命中真实的 kernel 对象；
+- `OpenSharedHandle` 校验 magic 后 `QueryInterface` 出请求的接口；`OpenSharedHandleByName` 走名字表。
+
+**限制**：跨进程不成立（Wine 里的真实共享内存段没接）；`OpenSharedHandle` 返回的对象仍绑定在**原始设备**上，若应用试图把它用在另一个 `ID3D12Device` 上，D3D12 本应返回一个属于新设备的包装对象——目前直接给原对象。
+
+**`CreatePipelineLibrary`**
+
+Metal 的 PSO 不能序列化成 D3D12 blob，所以库只缓存**活对象**：
+
+- `StorePipeline(name, pso)` 存引用；`LoadGraphicsPipeline` / `LoadComputePipeline` 命中就返回同一个 PSO，不重新编译——这正是引擎第二次启动跳过编译的用法；
+- `GetSerializedSize` / `Serialize` 只写一个带 magic 的头部；把这个 blob 重新喂给 `CreatePipelineLibrary` 会得到一个空库，未命中的 `Load*` 返回 `E_INVALIDARG`（等于 cache miss，应用回退到从描述创建）。
+- 因此**磁盘缓存不生效**，每次进程启动都要重新编译着色器。要真正做到这一点需要把 Metal 二进制归档序列化，属于独立项目。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

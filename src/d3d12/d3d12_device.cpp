@@ -26,10 +26,46 @@
 #include "ftl.hpp"
 #include "log/log.hpp"
 #include <map>
+#include <mutex>
+#include <string>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
 namespace dxmt {
+
+namespace {
+
+constexpr uint64_t kSharedHandleMagic = 0xD3D1200000000000ull;
+constexpr uint64_t kSharedHandleTokenMask = 0x0000FFFFFFFFFFFFull;
+
+HANDLE
+SharedHandleFromToken(uint64_t token) {
+  return (HANDLE)(uintptr_t)(kSharedHandleMagic | (token & kSharedHandleTokenMask));
+}
+
+bool
+TokenFromSharedHandle(HANDLE handle, uint64_t &token) {
+  auto raw = (uint64_t)(uintptr_t)handle;
+  if ((raw & ~kSharedHandleTokenMask) != kSharedHandleMagic)
+    return false;
+  token = raw & kSharedHandleTokenMask;
+  return token != 0;
+}
+
+struct SharedHandleTable {
+  std::mutex mutex;
+  uint64_t next_token = 1;
+  std::map<uint64_t, Com<ID3D12DeviceChild>> objects;
+  std::map<std::wstring, uint64_t> names;
+};
+
+SharedHandleTable &
+SharedHandleTableInstance() {
+  static SharedHandleTable table;
+  return table;
+}
+
+} // namespace
 
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
@@ -1306,21 +1342,76 @@ public:
     return CreateReservedResource(pDesc, LayoutToResourceState(InitialLayout), pOptimizedClearValue, riid, ppvResource);
   }
 
+  /**
+   * \brief Process-wide table behind `CreateSharedHandle` / `OpenSharedHandle`.
+   *
+   * A Metal resource cannot be handed to another process the way a D3D12 shared
+   * handle can, but the dominant use of the API inside one process is to obtain a
+   * second reference to a resource, a heap or a fence (D3D11On12 interop, engines
+   * that share a swap chain image between devices). Keeping a strong reference in a
+   * table and handing back a synthetic handle covers that case exactly.
+   *
+   * The handle value carries a magic in the high bits so that a stray `CloseHandle`
+   * cannot hit a real kernel object, and `OpenSharedHandle` rejects anything that
+   * does not match.
+   */
   HRESULT STDMETHODCALLTYPE
   CreateSharedHandle(
       ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
   ) {
-    return E_NOTIMPL;
+    if (!handle)
+      return E_POINTER;
+    *handle = nullptr;
+    if (!object)
+      return E_INVALIDARG;
+
+    auto entry = Com<ID3D12DeviceChild>::queryFrom(object);
+    if (!entry)
+      return E_INVALIDARG;
+
+    auto &table = SharedHandleTableInstance();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto token = table.next_token++;
+    table.objects.emplace(token, std::move(entry));
+    if (name)
+      table.names[name] = token;
+    *handle = SharedHandleFromToken(token);
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandle(HANDLE handle, REFIID riid, void **object) {
-    return E_NOTIMPL;
+    if (!object)
+      return E_POINTER;
+    *object = nullptr;
+
+    uint64_t token;
+    if (!TokenFromSharedHandle(handle, token))
+      return E_INVALIDARG;
+
+    auto &table = SharedHandleTableInstance();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto it = table.objects.find(token);
+    if (it == table.objects.end())
+      return E_INVALIDARG;
+    return it->second->QueryInterface(riid, object);
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
-    return E_NOTIMPL;
+    if (!handle)
+      return E_POINTER;
+    *handle = nullptr;
+    if (!name)
+      return E_INVALIDARG;
+
+    auto &table = SharedHandleTableInstance();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto it = table.names.find(name);
+    if (it == table.names.end())
+      return E_INVALIDARG;
+    *handle = SharedHandleFromToken(it->second);
+    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -1508,7 +1599,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) {
-    return E_NOTIMPL;
+    return dxmt::CreatePipelineLibrary(this, blob, blob_size, iid, lib);
   };
 
   HRESULT STDMETHODCALLTYPE

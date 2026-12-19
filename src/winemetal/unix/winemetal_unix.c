@@ -800,6 +800,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  unsigned debug_group_depth = 0;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
@@ -882,18 +883,25 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     case WMTComputeCommandInsertDebugSignpost:
     case WMTComputeCommandPopDebugGroup: {
       struct wmtcmd_debug_marker *body = (struct wmtcmd_debug_marker *)next;
-      id<MTLCommandBuffer> cmdbuf = [(id<MTLCommandEncoder>)encoder commandBuffer];
+      /* Groups must be balanced per encoder: a pop without a push would abort
+         the whole command buffer, so unbalanced pops are dropped here and any
+         group left open is closed when the encoder finishes. */
       if (body->type == WMTComputeCommandPopDebugGroup) {
-        [cmdbuf popDebugGroup];
+        if (debug_group_depth) {
+          [encoder popDebugGroup];
+          debug_group_depth--;
+        }
       } else {
         @autoreleasepool {
           NSString *label = [[NSString alloc] initWithBytes:body->label
                                                      length:strnlen(body->label, WMT_DEBUG_MARKER_NAME_LENGTH)
                                                    encoding:NSUTF8StringEncoding];
-          if (body->type == WMTComputeCommandPushDebugGroup)
-            [cmdbuf pushDebugGroup:label];
-          else
-            [cmdbuf insertDebugSignpost:label];
+          if (body->type == WMTComputeCommandPushDebugGroup) {
+            [encoder pushDebugGroup:label];
+            debug_group_depth++;
+          } else {
+            [encoder insertDebugSignpost:label];
+          }
           [label release];
         }
       }
@@ -903,6 +911,9 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
 
     next = next->next.ptr;
   }
+  while (debug_group_depth--) {
+    [encoder popDebugGroup];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -911,6 +922,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  unsigned debug_group_depth = 0;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -1014,18 +1026,25 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandInsertDebugSignpost:
     case WMTRenderCommandPopDebugGroup: {
       struct wmtcmd_debug_marker *body = (struct wmtcmd_debug_marker *)next;
-      id<MTLCommandBuffer> cmdbuf = [(id<MTLCommandEncoder>)encoder commandBuffer];
+      /* Groups must be balanced per encoder: a pop without a push would abort
+         the whole command buffer, so unbalanced pops are dropped here and any
+         group left open is closed when the encoder finishes. */
       if (body->type == WMTRenderCommandPopDebugGroup) {
-        [cmdbuf popDebugGroup];
+        if (debug_group_depth) {
+          [encoder popDebugGroup];
+          debug_group_depth--;
+        }
       } else {
         @autoreleasepool {
           NSString *label = [[NSString alloc] initWithBytes:body->label
                                                      length:strnlen(body->label, WMT_DEBUG_MARKER_NAME_LENGTH)
                                                    encoding:NSUTF8StringEncoding];
-          if (body->type == WMTRenderCommandPushDebugGroup)
-            [cmdbuf pushDebugGroup:label];
-          else
-            [cmdbuf insertDebugSignpost:label];
+          if (body->type == WMTRenderCommandPushDebugGroup) {
+            [encoder pushDebugGroup:label];
+            debug_group_depth++;
+          } else {
+            [encoder insertDebugSignpost:label];
+          }
           [label release];
         }
       }
@@ -1275,6 +1294,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     }
     next = next->next.ptr;
+  }
+  while (debug_group_depth--) {
+    [encoder popDebugGroup];
   }
   return STATUS_SUCCESS;
 }

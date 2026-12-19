@@ -161,7 +161,7 @@ desc = load(heap_base + idx)
 | 层 | 文件 | 内容 |
 | --- | --- | --- |
 | ABI | `src/winemetal/winemetal.h` | 渲染/计算两个命令枚举尾部各追加 `InsertDebugSignpost` / `PushDebugGroup` / `PopDebugGroup`；新增共享 POD `wmtcmd_debug_marker`（`type` + `next` + 内联 `char label[64]`） |
-| unix 解码 | `src/winemetal/unix/winemetal_unix.c` | 两个 `encodeCommands` 的 switch 各加三个 case，取 `[encoder commandBuffer]` 调 `pushDebugGroup:` / `popDebugGroup` / `insertDebugSignpost:`，标签用 `NSString initWithBytes:` 在局部 `@autoreleasepool` 里构造 |
+| unix 解码 | `src/winemetal/unix/winemetal_unix.c` | 两个 `encodeCommands` 的 switch 各加三个 case，直接调编码器自身的 `pushDebugGroup:` / `popDebugGroup` / `insertDebugSignpost:`（`MTLCommandEncoder` 协议自带，不需要先拿 `commandBuffer`），标签用 `NSString initWithBytes:` 在局部 `@autoreleasepool` 里构造；每个编码器维护 `debug_group_depth`，多余的 pop 丢弃、收尾时把未配对的 push 全部关掉 |
 | 前端 | `src/d3d12/d3d12_command_list.cpp` | `EmitDebugMarkerCommand()` 按当前编码器类型写入渲染或计算命令流；`FlushPendingDebugMarkers()` 在 `StartCommandListPass()` 里补发此前排队的标记，`ResetState()` 清空 |
 
 三处设计取舍：
@@ -169,13 +169,14 @@ desc = load(heap_base + idx)
 1. **标签内联而不是传 `obj_handle_t`**。命令流是 POD，录制完成后由队列重放，句柄要额外管理生命周期；
    代价是名字截断到 63 字节（`WMT_DEBUG_MARKER_NAME_LENGTH`），PIX3 的阶段名远短于此。
 2. **标记走渲染/计算命令流而不是命令缓冲区级接口**。dxmt 没有持有 `MTLCommandBuffer` 的命令列表，
-   编码器才是重放单位；`pushDebugGroup` 本身是命令缓冲区级 API，从编码器里调用语义等价。
+   编码器才是重放单位；`MTLCommandEncoder` 协议本身就有 `pushDebugGroup:`/`insertDebugSignpost:`，
+   无需绕到命令缓冲区。组必须严格配平（多余的 pop 会让整条命令缓冲区中止），所以解码端自己记账。
 3. **没有编码器时排队**。标题常在第一次绘制之前就 `BeginEvent`，直接丢弃会让整组事件丢失；
    排队到第一个渲染/计算 pass 再补发。若整份命令列表没有任何 pass，标记随之丢弃并 `WARN`。
 
 已知限制：以 blit pass（缓冲拷贝、查询解析）为主的命令列表里发出的标记会延迟到下一个渲染/计算 pass，
-在时间线上位置略有偏移；跨命令列表的 `BeginEvent`/`EndEvent` 不配对时，Metal 对多余的 `popDebugGroup`
-是忽略而非报错。
+在时间线上位置略有偏移；`BeginEvent` 跨命令列表、或编码器在中途切换时，配对在编码器边界被截断——
+未关闭的组由解码端在编码器收尾时补 pop，多余的 pop 直接丢弃，不会中止命令缓冲区。
 
 ### 3.5 DXR（C 档，单独立项）
 

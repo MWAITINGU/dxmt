@@ -75,8 +75,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: d3d12-arm64ec
+          # winemetal is a separate PE dll plus its unix half; d3d12.dll
+          # imports it, so the d3d12 folder alone cannot run.
           path: |
             build/src/d3d12/**
+            build/src/winemetal/**
             build/tests/d3d12/**
             build/meson-logs/**
           retention-days: 7

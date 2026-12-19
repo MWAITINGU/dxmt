@@ -9,3 +9,6 @@ option('enable_tests', type : 'boolean', value : false)
 option('enable_nvapi', type : 'boolean', value : false)
 option('enable_nvngx', type : 'boolean', value : false)
 option('enable_d3d12', type : 'boolean', value : false)
+# The headless D3D12 smoke suite is kept behind its own switch so the regular
+# test targets (which want a window and extra assets) stay untouched.
+option('enable_d3d12_smoke', type : 'boolean', value : false)

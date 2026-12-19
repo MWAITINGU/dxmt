@@ -208,3 +208,7 @@ subdir('src')
 if get_option('enable_tests')
 subdir('tests')
 endif
+
+if get_option('enable_d3d12_smoke')
+subdir('tests/d3d12')
+endif

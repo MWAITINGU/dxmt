@@ -63,6 +63,7 @@ jobs:
           meson setup build \
             --cross-file build-arm64ec.txt \
             -Denable_d3d12=true \
+            -Denable_d3d12_smoke=true \
             -Dnative_llvm_path="$LLVM_PREFIX" \
             -Dwine_install_path="$PWD/toolchains/wine" \
             --buildtype debugoptimized 2>&1 | tail -60
@@ -80,6 +81,7 @@ jobs:
           name: d3d12-arm64ec
           path: |
             build/src/d3d12/**
+            build/tests/d3d12/**
             build/meson-logs/**
           retention-days: 7
           if-no-files-found: warn

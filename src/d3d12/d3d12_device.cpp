@@ -107,7 +107,7 @@ public:
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
     if (!ppvObject)
       return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_ID3D12DeviceChild || riid == IID_ID3D12LifetimeTracker) {
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D12DeviceChild) || riid == __uuidof(ID3D12LifetimeTracker)) {
       *ppvObject = static_cast<ID3D12LifetimeTracker *>(this);
       AddRef();
       return S_OK;
@@ -142,7 +142,7 @@ public:
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
     if (!ppvObject)
       return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_ID3D12DeviceChild || riid == IID_ID3D12ShaderCacheSession) {
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D12DeviceChild) || riid == __uuidof(ID3D12ShaderCacheSession)) {
       *ppvObject = static_cast<ID3D12ShaderCacheSession *>(this);
       AddRef();
       return S_OK;
@@ -1746,7 +1746,7 @@ public:
     // X1 is the "closed, no initial PSO" flavour: the device allocates an
     // allocator itself and hands back a list already in the closed state.
     Com<ID3D12CommandAllocator> allocator;
-    HRESULT hr = CreateCommandAllocator(Type, IID_ID3D12CommandAllocator, (void **)&allocator);
+    HRESULT hr = CreateCommandAllocator(Type, __uuidof(ID3D12CommandAllocator), (void **)&allocator);
     if (FAILED(hr))
       return hr;
     hr = CreateCommandList(NodeMask, Type, allocator.ptr(), nullptr, riid, ppCommandList);

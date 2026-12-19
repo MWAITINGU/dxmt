@@ -28,6 +28,13 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_HEAP_PROPERTIES heap_props_;
   D3D12_HEAP_FLAGS heap_flags_;
 
+  /* Set for `D3D12_HEAP_FLAG_SHARED`: the mapping this buffer is backed by.
+   * Metal has no shared buffer handle, so the memory itself is what travels:
+   * a named file mapping both processes map and hand to
+   * `newBufferWithBytesNoCopy`. */
+  void *shared_view_ = nullptr;
+  void *shared_mapping_ = nullptr;
+
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
 
@@ -60,6 +67,12 @@ public:
         return E_INVALIDARG;
     }
 
+    if (HeapFlags & D3D12_HEAP_FLAG_SHARED) {
+      if (pHeap)
+        return E_INVALIDARG;
+      return InitializeShared();
+    }
+
     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
 
     Flags<BufferAllocationFlag> flags;
@@ -72,9 +85,88 @@ public:
     return S_OK;
   };
 
+  /**
+   * \brief Import path: adopt a mapping another process exported.
+   *
+   * A buffer cannot be given to another process, but the memory it lives in
+   * can: both sides map the same named section and wrap it in place.
+   */
+  HRESULT
+  InitializeFromShared(const D3D12_RESOURCE_DESC *pDesc, void *view, void *mapping) {
+    desc_ = *pDesc;
+    desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    /* The memory is CPU visible on both sides, so Map() must succeed. */
+    heap_props_ = {};
+    heap_props_.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap_props_.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    heap_props_.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    shared_view_ = view;
+    shared_mapping_ = mapping;
+
+    const UINT64 size = SharedMappingSize(desc_.Width);
+    buffer = new Buffer(size, device_->GetMTLDevice());
+    buffer->setHostPointer(view);
+    Flags<BufferAllocationFlag> flags;
+    buffer->rename(buffer->allocate(flags));
+    device_->RegisterResidencyAndVA(buffer->current());
+    return S_OK;
+  }
+
+private:
+  static constexpr UINT64
+  SharedMappingSize(UINT64 width) {
+    constexpr UINT64 page = DXMT_PAGE_SIZE;
+    return (width + page - 1) / page * page;
+  }
+
+  /**
+   * \brief Create path for `D3D12_HEAP_FLAG_SHARED` buffers.
+   *
+   * The name of the section goes into `shared_export_name_` so that
+   * `CreateSharedHandle` can publish it for `OpenSharedHandleByName`.
+   */
+  HRESULT
+  InitializeShared() {
+    char name[54] = {};
+    MakeUniqueSharedName(name);
+
+    const UINT64 size = SharedMappingSize(desc_.Width);
+    HANDLE mapping = CreateFileMappingA(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, name
+    );
+    if (!mapping) {
+      ERR("Buffer: CreateFileMapping failed for a shared buffer");
+      return E_FAIL;
+    }
+    void *view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if (!view) {
+      ERR("Buffer: MapViewOfFile failed for a shared buffer");
+      CloseHandle(mapping);
+      return E_FAIL;
+    }
+
+    shared_view_ = view;
+    shared_mapping_ = mapping;
+    memcpy(shared_export_name_, name, sizeof(shared_export_name_));
+
+    buffer = new Buffer(size, device_->GetMTLDevice());
+    buffer->setHostPointer(view);
+    Flags<BufferAllocationFlag> flags;
+    buffer->rename(buffer->allocate(flags));
+    device_->RegisterResidencyAndVA(buffer->current());
+
+    DEBUG("Buffer: shared buffer exported as ", name);
+    return S_OK;
+  }
+
+public:
   ~MTLD3D12Buffer() {
     if (buffer)
       device_->UnregisterResidencyAndVA(buffer->current());
+    if (shared_view_)
+      UnmapViewOfFile(shared_view_);
+    if (shared_mapping_)
+      CloseHandle(shared_mapping_);
   }
 
   HRESULT
@@ -275,6 +367,19 @@ CreateCommittedBuffer(
 ) {
   auto buffer = Com(new MTLD3D12Buffer(pDevice));
   HRESULT hr = buffer->Initialize(pHeapProps, HeapFlags, pDesc, OptimizedClearValue, nullptr, 0);
+  if (FAILED(hr))
+    return hr;
+  if (!ppResource)
+    return S_FALSE;
+  return buffer->QueryInterface(riid, ppResource);
+}
+
+HRESULT
+CreateSharedBuffer(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, void *view, void *mapping, REFIID riid, void **ppResource
+) {
+  auto buffer = Com(new MTLD3D12Buffer(pDevice));
+  HRESULT hr = buffer->InitializeFromShared(pDesc, view, mapping);
   if (FAILED(hr))
     return hr;
   if (!ppResource)

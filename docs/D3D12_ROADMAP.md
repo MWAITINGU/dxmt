@@ -282,7 +282,17 @@ Metal 的 PSO 不能序列化成 D3D12 blob，所以库只缓存**活对象**：
 - `D3D12_HEAP_FLAG_SHARED` 的纹理走 `Texture::allocate(Shared)` → `allocation->machPort` → `WMTBootstrapRegister` → `D3DKMT_CREATEALLOCATION(CreateShared|CreateResource, ExistingSysMem)`，`D3D12SharedResourceData{mach_port_name, dimension, desc, mutex_handle, api_marker}` 放进 private runtime data。`api_marker` 是 d3d11 结构里没有的字段，用来把两种记录区分开。
 - `CreateSharedHandle`：资源有 `shared_global_` 时走 `D3DKMTShareObjects`（带 `\Sessions\<id>\BaseNamedObjects\` 前缀 + `OBJ_CASE_INSENSITIVE`），否则回退进程内合成 handle。
 - `OpenSharedHandle`：先按合成 handle magic 查表；不是就按 KMT 全局句柄走 `D3DKMTQueryResourceInfo` → 校验 marker/size → `D3DKMTOpenResource2` → `WMTBootstrapLookUp` → `CreateSharedTexture`（`Texture::import(mach_port)`）。
-- 仍缺：`OpenSharedHandleByName` 跨进程（按名字开 NT 对象没有对应的 gdi32 导出）、buffer 共享（走进程内表）、3D/1D 纹理导入（当前只接受 2D）。
+- **共享 buffer**：Metal 没有共享 buffer 句柄，改传内存——创建侧 `CreateFileMappingA` 一个命名 section 并
+  `MapViewOfFile`，指针交给 `Buffer::setHostPointer` 走 `newBufferWithBytesNoCopy`；打开侧
+  `OpenFileMappingA` + `MapViewOfFile` 包同一段物理内存。双端写立即可见，无需拷贝。
+- **按名字跨进程打开**：`CreateSharedHandle` 带名字时把 `D3D12SharedNameRecord{magic, version, api_marker,
+  dimension, desc, export_name}` 写进 `%TEMP%\dxmt-d3d12-shared\<FNV64(name)>.bin`；
+  `OpenSharedHandleByName` 先查进程内名字表，未命中就读记录并按维度分派（buffer → section，纹理 →
+  bootstrap port），重建出的资源再塞回进程内表生成 handle。这样绕开了 wine 没导出的
+  `OBJECT_ATTRIBUTES` 名字查找，跨进程成立。
+- **1D/3D 纹理导入**：`OpenSharedHandle` 不再限制 2D，`PopulateWMTTextureInfo` 本来就按
+  `D3D12_RESOURCE_DIMENSION` 选 `texture_type`，导入路径直接复用。
+- 仍缺：匿名共享句柄跨进程（需要 KMT 全局句柄，buffer 侧没有）；导出记录没有失效清理，靠名字哈希覆盖。
 
 ### 3.6.1 render pass 的存储动作与多围栏等待
 

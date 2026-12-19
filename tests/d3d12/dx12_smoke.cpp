@@ -817,6 +817,69 @@ static Res CaseSharedHandle(ID3D12Device *dev) {
   return kOk;
 }
 
+/* Named exports are the only path that works across processes: the opening side
+ * knows nothing but the name, so everything it needs has to travel with it.
+ * Both resource kinds are exercised here, in-process. */
+static Res CaseSharedByName(ID3D12Device *dev) {
+  const wchar_t *name = L"dxmt-smoke-shared";
+  const wchar_t *buffer_name = L"dxmt-smoke-shared-buffer";
+
+  D3D12_RESOURCE_DESC tex_desc = Tex2DDesc(16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+  D3D12_HEAP_PROPERTIES heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+  ID3D12Resource *tex = nullptr;
+  HRESULT hr = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &tex_desc, D3D12_RESOURCE_STATE_COMMON,
+                                            nullptr, IID_PPV_ARGS(&tex));
+  if (hr == E_NOTIMPL) {
+    printf("  note: D3D12_HEAP_FLAG_SHARED is E_NOTIMPL\n");
+    return kSkip;
+  }
+  OK(hr);
+
+  HANDLE tex_handle = nullptr;
+  OK(dev->CreateSharedHandle(tex, nullptr, GENERIC_ALL, name, &tex_handle));
+
+  HANDLE tex_open = nullptr;
+  OK(dev->OpenSharedHandleByName(name, GENERIC_ALL, &tex_open));
+  ID3D12Resource *tex_imported = nullptr;
+  OK(dev->OpenSharedHandle(tex_open, IID_PPV_ARGS(&tex_imported)));
+  D3D12_RESOURCE_DESC got = tex_imported->GetDesc();
+  EXPECT(got.Width == tex_desc.Width && got.Height == tex_desc.Height && got.Format == tex_desc.Format);
+
+  D3D12_RESOURCE_DESC buffer_desc = BufferDesc(65536);
+  D3D12_HEAP_PROPERTIES upload = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+  ID3D12Resource *buffer = nullptr;
+  OK(dev->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_SHARED, &buffer_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                  nullptr, IID_PPV_ARGS(&buffer)));
+
+  HANDLE buf_handle = nullptr;
+  OK(dev->CreateSharedHandle(buffer, nullptr, GENERIC_ALL, buffer_name, &buf_handle));
+
+  HANDLE buf_open = nullptr;
+  OK(dev->OpenSharedHandleByName(buffer_name, GENERIC_ALL, &buf_open));
+  ID3D12Resource *buf_imported = nullptr;
+  OK(dev->OpenSharedHandle(buf_open, IID_PPV_ARGS(&buf_imported)));
+
+  /* Both sides map the same section, so a write on one side is visible on the
+   * other without any copy. */
+  void *local = nullptr, *remote = nullptr;
+  OK(buffer->Map(0, nullptr, &local));
+  OK(buf_imported->Map(0, nullptr, &remote));
+  memcpy(local, "dxmt", 5);
+  EXPECT(memcmp(remote, "dxmt", 5) == 0);
+  buffer->Unmap(0, nullptr);
+  buf_imported->Unmap(0, nullptr);
+
+  CloseHandle(buf_open);
+  CloseHandle(tex_open);
+  CloseHandle(buf_handle);
+  CloseHandle(tex_handle);
+  buf_imported->Release();
+  tex_imported->Release();
+  buffer->Release();
+  tex->Release();
+  return kOk;
+}
+
 static Res CaseResourceBarriers(ID3D12Device *dev) {
   ID3D12Resource *a = nullptr, *b = nullptr;
   D3D12_RESOURCE_DESC desc = BufferDesc(4096);
@@ -897,6 +960,7 @@ int main() {
       {"bundle", CaseBundle},
       {"pipeline_library", CasePipelineLibrary},
       {"shared_handle", CaseSharedHandle},
+      {"shared_by_name", CaseSharedByName},
       {"resource_barriers", CaseResourceBarriers},
   };
 

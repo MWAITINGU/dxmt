@@ -90,6 +90,89 @@ MakeUniqueSharedName(char (&out)[54]) {
                 static_cast<unsigned long long>(r2));
 }
 
+namespace {
+
+/**
+ * A record of one named export, dropped in the temp directory so that another
+ * process can find the resource behind an `OpenSharedHandleByName` name.
+ *
+ * D3D12 hands names out through NT object attributes; the Wine import dxmt
+ * builds against does not expose an `OBJECT_ATTRIBUTES` lookup, so the name ->
+ * export mapping is written by hand instead. The record is keyed by a hash of
+ * the name and contains everything needed to rebuild the resource: its
+ * description plus the bootstrap name (texture) or section name (buffer).
+ */
+constexpr uint32_t kSharedNameRecordMagic = 0x4e323144; /* "D12N" */
+constexpr uint32_t kSharedNameRecordVersion = 1;
+
+struct D3D12SharedNameRecord {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t api_marker;
+  uint32_t dimension;
+  D3D12_RESOURCE_DESC desc;
+  char export_name[54];
+  uint64_t created;
+};
+
+void
+SharedRecordPath(const WCHAR *name, char (&out)[MAX_PATH]) {
+  char temp[MAX_PATH] = {};
+  if (!GetTempPathA(MAX_PATH, temp))
+    temp[0] = 0;
+  char dir[MAX_PATH] = {};
+  std::snprintf(dir, sizeof(dir), "%sdxmt-d3d12-shared", temp);
+  CreateDirectoryA(dir, nullptr);
+
+  uint64_t hash = 1469598103934665603ull;
+  for (const WCHAR *p = name; *p; p++) {
+    hash ^= static_cast<uint16_t>(*p);
+    hash *= 1099511628211ull;
+  }
+  std::snprintf(out, MAX_PATH, "%s\\%016llx.bin", dir, static_cast<unsigned long long>(hash));
+}
+
+bool
+WriteSharedRecord(const WCHAR *name, MTLD3D12Resource *resource) {
+  if (!name || !name[0] || !resource || !resource->shared_export_name_[0])
+    return false;
+
+  D3D12SharedNameRecord record = {};
+  record.magic = kSharedNameRecordMagic;
+  record.version = kSharedNameRecordVersion;
+  record.api_marker = kD3D12SharedApiMarker;
+  resource->GetDesc(&record.desc);
+  record.dimension = record.desc.Dimension;
+  memcpy(record.export_name, resource->shared_export_name_, sizeof(record.export_name));
+  record.created = GetTickCount64();
+
+  char path[MAX_PATH] = {};
+  SharedRecordPath(name, path);
+  HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+  DWORD written = 0;
+  const bool ok = WriteFile(file, &record, sizeof(record), &written, nullptr) && written == sizeof(record);
+  CloseHandle(file);
+  return ok;
+}
+
+bool
+ReadSharedRecord(const WCHAR *name, D3D12SharedNameRecord &record) {
+  char path[MAX_PATH] = {};
+  SharedRecordPath(name, path);
+  HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+  DWORD read = 0;
+  const bool ok = ReadFile(file, &record, sizeof(record), &read, nullptr) && read == sizeof(record);
+  CloseHandle(file);
+  return ok && record.magic == kSharedNameRecordMagic && record.version == kSharedNameRecordVersion &&
+         record.api_marker == kD3D12SharedApiMarker;
+}
+
+} // namespace
+
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
 HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
@@ -1458,6 +1541,7 @@ public:
         ERR("CreateSharedHandle: D3DKMTShareObjects failed");
         return E_FAIL;
       }
+      WriteSharedRecord(name, resource);
       return S_OK;
     }
 
@@ -1469,8 +1553,10 @@ public:
     std::lock_guard<std::mutex> lock(table.mutex);
     auto token = table.next_token++;
     table.objects.emplace(token, std::move(entry));
-    if (name)
+    if (name) {
       table.names[name] = token;
+      WriteSharedRecord(name, dynamic_cast<MTLD3D12Resource *>(object));
+    }
     *handle = SharedHandleFromToken(token);
     return S_OK;
   };
@@ -1506,8 +1592,10 @@ public:
       WARN("OpenSharedHandle: handle does not describe a D3D12 shared resource");
       return E_INVALIDARG;
     }
-    if (runtime.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-      WARN("OpenSharedHandle: only 2D shared textures can be imported");
+    if (runtime.dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      /* Buffers travel as a file mapping and are opened by name; a KMT global
+       * handle for one has no Metal equivalent to import. */
+      WARN("OpenSharedHandle: shared buffers can only be opened by name");
       return E_INVALIDARG;
     }
 
@@ -1530,27 +1618,79 @@ public:
       return E_INVALIDARG;
     }
 
-    return CreateSharedTexture(this, &runtime.desc, port, open.hResource, riid, object);
+    return CreateSharedTexture(
+        this, &runtime.desc, port, open.hResource, runtime.mach_port_name, riid, object
+    );
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
-    /* Only names that CreateSharedHandle registered inside this process are
-     * reachable: opening an NT object by name needs an OBJECT_ATTRIBUTES lookup
-     * the mingw gdi32 import does not expose, so a cross-process by-name open
-     * still cannot be served. */
     if (!handle)
       return E_POINTER;
     *handle = nullptr;
     if (!name)
       return E_INVALIDARG;
 
+    {
+      auto &table = SharedHandleTableInstance();
+      std::lock_guard<std::mutex> lock(table.mutex);
+      auto it = table.names.find(name);
+      if (it != table.names.end()) {
+        *handle = SharedHandleFromToken(it->second);
+        return S_OK;
+      }
+    }
+
+    /* Another process published this name. Read the record it left behind,
+     * rebuild the resource on this side, and hand back a local handle that
+     * OpenSharedHandle can resolve. */
+    D3D12SharedNameRecord record = {};
+    if (!ReadSharedRecord(name, record)) {
+      WARN("OpenSharedHandleByName: no export record for this name");
+      return E_INVALIDARG;
+    }
+
+    Com<ID3D12Resource> resource;
+    if (record.dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, record.export_name);
+      if (!mapping) {
+        WARN("OpenSharedHandleByName: OpenFileMapping failed for ", record.export_name);
+        return E_INVALIDARG;
+      }
+      const UINT64 size = (record.desc.Width + DXMT_PAGE_SIZE - 1) / DXMT_PAGE_SIZE * DXMT_PAGE_SIZE;
+      void *view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+      if (!view) {
+        CloseHandle(mapping);
+        return E_INVALIDARG;
+      }
+      HRESULT hr = CreateSharedBuffer(
+          this, &record.desc, view, mapping, __uuidof(ID3D12Resource), (void **)&resource
+      );
+      if (FAILED(hr))
+        return hr;
+    } else {
+      mach_port_t port = 0;
+      if (!WMTBootstrapLookUp(record.export_name, &port)) {
+        WARN("OpenSharedHandleByName: bootstrap lookup failed for ", record.export_name);
+        return E_INVALIDARG;
+      }
+      HRESULT hr = CreateSharedTexture(
+          this, &record.desc, port, 0, record.export_name, __uuidof(ID3D12Resource), (void **)&resource
+      );
+      if (FAILED(hr))
+        return hr;
+    }
+
+    auto shareable = Com<ID3D12DeviceChild>::queryFrom(resource.ptr());
+    if (!shareable)
+      return E_INVALIDARG;
+
     auto &table = SharedHandleTableInstance();
     std::lock_guard<std::mutex> lock(table.mutex);
-    auto it = table.names.find(name);
-    if (it == table.names.end())
-      return E_INVALIDARG;
-    *handle = SharedHandleFromToken(it->second);
+    auto token = table.next_token++;
+    table.objects.emplace(token, std::move(shareable));
+    table.names[name] = token;
+    *handle = SharedHandleFromToken(token);
     return S_OK;
   };
 

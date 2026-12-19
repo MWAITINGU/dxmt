@@ -110,6 +110,13 @@ public:
   D3DKMT_HANDLE shared_global_ = 0;
   D3DKMT_HANDLE shared_resource_ = 0;
 
+  /**
+   * How another process finds this resource: the bootstrap-server name of the
+   * Metal texture's mach port, or the name of the file mapping a shared buffer
+   * lives in. Empty for resources that are not shared.
+   */
+  char shared_export_name_[54] = {};
+
   virtual HRESULT STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
 
@@ -357,7 +364,18 @@ CreatePlacedTexture(
 HRESULT
 CreateSharedTexture(
     MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource,
-    REFIID riid, void **ppResource
+    const char *export_name, REFIID riid, void **ppResource
+);
+
+/**
+ * Wrap a buffer another process exported. Metal has no shared buffer, so both
+ * sides map the same named section and wrap it in place; `view` is that mapping
+ * and `mapping` the handle the object closes when it goes away.
+ */
+HRESULT
+CreateSharedBuffer(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, void *view, void *mapping, REFIID riid,
+    void **ppResource
 );
 
 HRESULT CreateCommittedBuffer(

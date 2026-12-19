@@ -181,9 +181,11 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
     options |= WMTResourceStorageModeManaged;
   }
   WMTBufferInfo info;
-  info.memory.set(0);
+  info.memory.set(host_pointer_);
   info.length = length_;
   info.options = options;
+  if (host_pointer_)
+    flags.set(BufferAllocationFlag::HostPointer);
   return new BufferAllocation(device_, info, flags);
 };
 

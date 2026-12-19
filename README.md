@@ -62,11 +62,16 @@ DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader
 `SetPredication`、tiled resources（`CopyTiles` / `GetResourceTiling`）、meta command、
 protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
 
-共享与 PSO 缓存的边界：纹理的跨进程共享走 D3DKMT + bootstrap + mach port（与 d3d11 同一条链路），
-但只覆盖 2D 纹理；`OpenSharedHandleByName` 仍只在本进程内有效（按名字打开 NT 对象所需的
-`OBJECT_ATTRIBUTES` 查找没有对应的 gdi32 导出）。PSO 磁盘缓存依赖 `MTLBinaryArchive`，只在**同一 GPU +
-同一 OS build** 上命中，换了就退回编译——这正好对应 D3D12 的 `D3D12_ERROR_ADAPTER_NOT_FOUND` /
-`D3D12_ERROR_DRIVER_VERSION_MISMATCH`。
+共享与 PSO 缓存的边界：
+
+- 纹理走 D3DKMT + bootstrap + mach port（与 d3d11 同一条链路），1D/2D/3D 都能导入；
+- buffer 没有对应的 Metal 共享句柄，改为两边映射同一个命名 section 再交给
+  `newBufferWithBytesNoCopy`，所以只能按名字打开；
+- 按名字打开（`OpenSharedHandleByName`）靠导出记录：`CreateSharedHandle` 带名字时把描述符和导出名写进
+  临时目录，另一个进程读到就能重建资源。绕开 wine 未导出的 `OBJECT_ATTRIBUTES` 查找；
+- 匿名共享句柄仍只在本进程内有效（跨进程需要 KMT 全局句柄，buffer 没有）；
+- PSO 磁盘缓存依赖 `MTLBinaryArchive`，只在**同一 GPU + 同一 OS build** 上命中，换了就退回编译——这正好
+  对应 D3D12 的 `D3D12_ERROR_ADAPTER_NOT_FOUND` / `D3D12_ERROR_DRIVER_VERSION_MISMATCH`。
 
 ## 怎么构建
 
@@ -90,6 +95,7 @@ meson compile -C build
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-19 | B 缺口补齐：共享 buffer（命名 section + `newBufferWithBytesNoCopy`，双端映射同一物理内存）、按名字跨进程打开（导出记录取代 NT 对象查找）、1D/3D 纹理导入；smoke 增加 `shared_by_name` 用例 |
 | 2026-12-19 | 计划 A/B 后端落地：设备级 `MTLBinaryArchive` PSO 缓存（`DXMT_D3D12_PSO_CACHE`，四处 PSO 创建点全部接入，64 条落盘一次）；`ID3D12PipelineLibrary` blob v2（环境指纹 + FNV 校验 + 名字表 + 归档字节，跨 GPU/OS 返回规范错误码）；跨进程共享（`D3DKMTCreateDevice` + 共享分配 + `WMTBootstrapRegister` + `D3DKMTShareObjects`/`OpenResource2` + `Texture::import`），`CreateSharedHandle`/`OpenSharedHandle` 双轨 |
 | 2026-12-19 | 运行时 smoke test 落地（`tests/d3d12/dx12_smoke.cpp`，10 个无窗口用例，PASS/FAIL/SKIP 三态，退出码=失败数）；调研笔记落档 `docs/RESEARCH-NOTES.md`（MoltenVK / vkd3d-proton / DXVK / 自家 d3d11 五路对照） |
 | 2026-12-19 | 计数器采样改为按能力分支（Apple 用 pass 边界 + 强制拆 pass，render 用分阶段索引）；共享句柄与内存内 PSO 库；`BeginRenderPass` 的 DISCARD 落成 Metal `dontCare`；多围栏等待真实现 |

@@ -41,6 +41,8 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  /* backed by a host pointer the caller owns (a cross-process shared mapping) */
+  HostPointer = 8,
 };
 
 struct BufferViewKey {
@@ -190,6 +192,17 @@ public:
 
   Buffer(uint64_t length, WMT::Device device) : length_(length), device_(device) {}
 
+  /**
+   * \brief Point the allocation at memory the caller owns.
+   *
+   * Used for cross-process shared buffers: the mapping lives in the d3d12
+   * object, the Buffer only borrows it. Must be called before `allocate`.
+   */
+  void
+  setHostPointer(void *pointer) {
+    host_pointer_ = pointer;
+  }
+
   WMT::Texture view(BufferViewKey key);
   WMT::Texture view(BufferViewKey key, BufferAllocation *allocation);
 
@@ -212,6 +225,8 @@ private:
   void prepareAllocationViews(BufferAllocation *allocation);
 
   uint64_t length_;
+
+  void *host_pointer_ = nullptr;
 
   Rc<BufferAllocation> current_;
   uint32_t version_ = 0;

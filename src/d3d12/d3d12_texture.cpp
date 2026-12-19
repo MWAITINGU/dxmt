@@ -243,7 +243,9 @@ public:
    * as-is: it already lives on the GPU, there is nothing to upload.
    */
   HRESULT
-  InitializeFromShared(const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource) {
+  InitializeFromShared(
+      const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource, const char *export_name
+  ) {
     desc_ = *pDesc;
     WMTTextureInfo texture_info;
     HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
@@ -260,6 +262,8 @@ public:
     }
     texture->rename(std::move(allocation));
     shared_resource_ = shared_resource;
+    if (export_name)
+      memcpy(shared_export_name_, export_name, sizeof(shared_export_name_));
     device_->RegisterResidency(texture->current()->texture());
     return S_OK;
   }
@@ -298,6 +302,7 @@ private:
     runtime.dimension = desc_.Dimension;
     runtime.desc = desc_;
     runtime.api_marker = kD3D12SharedApiMarker;
+    memcpy(shared_export_name_, runtime.mach_port_name, sizeof(shared_export_name_));
 
     D3DKMT_CREATEALLOCATION create = {};
     create.hDevice = kmt;
@@ -976,10 +981,10 @@ CreateCommittedTexture(
 HRESULT
 CreateSharedTexture(
     MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource,
-    REFIID riid, void **ppResource
+    const char *export_name, REFIID riid, void **ppResource
 ) {
   auto texture = Com(new MTLD3D12Texture(pDevice));
-  HRESULT hr = texture->InitializeFromShared(pDesc, port, shared_resource);
+  HRESULT hr = texture->InitializeFromShared(pDesc, port, shared_resource, export_name);
   if (FAILED(hr))
     return hr;
   if (!ppResource)

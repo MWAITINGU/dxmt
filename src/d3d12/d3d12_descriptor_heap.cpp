@@ -192,7 +192,10 @@ public:
     cpu_storage.ConstantBuffer.size = SizeInBytes;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
-      gpu_storage.ConstantBuffer.address = VA;
+      /* A null CBV (address zero) must not fault: point it at the device's
+       * zeroed buffer. Metal returns zero for out-of-bounds buffer reads, so a
+       * shader that samples it gets zeros. */
+      gpu_storage.ConstantBuffer.address = VA ? VA : device_->GetNullBufferAddress();
       gpu_storage.ConstantBuffer.size = SizeInBytes;
     }
     return S_OK;
@@ -253,7 +256,7 @@ public:
         gpu_storage.UAVBuffer.metadata = Slice.byteLength;
         gpu_storage.UAVBuffer.counter_pointer = Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0;
       } else {
-        gpu_storage.UAVBuffer.pointer = 0;
+        gpu_storage.UAVBuffer.pointer = device_->GetNullBufferAddress();
         gpu_storage.UAVBuffer.metadata = 0;
         gpu_storage.UAVBuffer.counter_pointer = 0;
       }
@@ -296,7 +299,7 @@ public:
         gpu_storage.SRVBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
         gpu_storage.SRVBuffer.metadata = Slice.byteLength;
       } else {
-        gpu_storage.SRVBuffer.pointer = 0;
+        gpu_storage.SRVBuffer.pointer = device_->GetNullBufferAddress();
         gpu_storage.SRVBuffer.metadata = 0;
       }
     }
@@ -316,7 +319,12 @@ public:
     cpu_storage.type = ShaderVisibleDescriptorType::Null;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
+      /* A buffer view is read as a raw pointer, and address zero would fault in
+       * the shader, so it points at the zeroed buffer. A texture view stays zero:
+       * resource id zero is Metal's own null texture and reads as zero. */
       gpu_storage.ZeroFilled = {{}};
+      if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+        gpu_storage.ZeroFilled[0] = device_->GetNullBufferAddress();
     }
     return S_OK;
   }
@@ -335,6 +343,8 @@ public:
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
+      if (pDesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+        gpu_storage.ZeroFilled[0] = device_->GetNullBufferAddress();
     }
     return S_OK;
   }

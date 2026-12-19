@@ -95,6 +95,7 @@ meson compile -C build
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-19 | null descriptor 补齐：设备建零缓冲 + 零描述符块（1024 项，每项指针指向零缓冲），空 descriptor table / VA 0 的 root CBV·SRV·UAV / `Create*View(nullptr)` 全部重定向过去，buffer 维度用零缓冲 VA、texture 维度用 resource id 0，Metal 越界读返回 0 |
 | 2026-12-19 | P0/P1 面核对并补齐：legacy `ResourceBarrier` 从"完全忽略"改为延迟拆 pass（transition/aliasing/UAV 三类都覆盖，encoder 边界的 fence 提供可见性），enhanced `Barrier` 同样拆 pass；修 12 处根参数槽越界判断（`>` → `>=`）；核对确认 root signature 全 8 个 Set\*Root\* 已实现、descriptor heap 走 GPU-resident buffer + VA（无需 argument buffer）、每队列独立 MTLCommandQueue、ExecuteIndirect 已有 GPU resolver |
 | 2026-12-19 | B 缺口补齐：共享 buffer（命名 section + `newBufferWithBytesNoCopy`，双端映射同一物理内存）、按名字跨进程打开（导出记录取代 NT 对象查找）、1D/3D 纹理导入；smoke 增加 `shared_by_name` 用例 |
 | 2026-12-19 | 计划 A/B 后端落地：设备级 `MTLBinaryArchive` PSO 缓存（`DXMT_D3D12_PSO_CACHE`，四处 PSO 创建点全部接入，64 条落盘一次）；`ID3D12PipelineLibrary` blob v2（环境指纹 + FNV 校验 + 名字表 + 归档字节，跨 GPU/OS 返回规范错误码）；跨进程共享（`D3DKMTCreateDevice` + 共享分配 + `WMTBootstrapRegister` + `D3DKMTShareObjects`/`OpenResource2` + `Texture::import`），`CreateSharedHandle`/`OpenSharedHandle` 双轨 |

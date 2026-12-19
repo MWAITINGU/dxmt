@@ -1749,7 +1749,8 @@ public:
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
       return;
-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] =
+        BaseDescriptor.ptr ? BaseDescriptor.ptr : device_->GetNullDescriptorAddress();
     dirty_state_.set(DirtyState::ComputeRootArguments);
   };
 
@@ -1759,7 +1760,8 @@ public:
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
       return;
-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] =
+        BaseDescriptor.ptr ? BaseDescriptor.ptr : device_->GetNullDescriptorAddress();
     dirty_state_.set(DirtyState::GraphicsRootArguments);
   };
 
@@ -1817,7 +1819,7 @@ public:
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
       return;
-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::ComputeRootArguments);
   };
 
@@ -1827,7 +1829,7 @@ public:
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
       return;
-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::GraphicsRootArguments);
   };
 
@@ -1836,7 +1838,7 @@ public:
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
       return;
-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::ComputeRootArguments);
   };
 
@@ -1846,7 +1848,7 @@ public:
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
       return;
-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::GraphicsRootArguments);
   };
 
@@ -1855,7 +1857,7 @@ public:
       return;
     if (Index >= rootsig_compute_->ParameterSlots)
       return;
-    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+    rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::ComputeRootArguments);
   };
 
@@ -1865,7 +1867,7 @@ public:
       return;
     if (Index >= rootsig_graphics_->ParameterSlots)
       return;
-    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+    rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA ? VA : device_->GetNullBufferAddress();
     dirty_state_.set(DirtyState::GraphicsRootArguments);
   };
 

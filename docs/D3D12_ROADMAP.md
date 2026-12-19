@@ -363,9 +363,13 @@ buffer 参数、mesh 路径的 CPU 展开（`ExecuteIndirectMeshUnroll`）都在
 
 **仍未做（写在明处的边界）**
 
-- **null descriptor table**：`SetGraphicsRootDescriptorTable(i, {})` 会把 0 写进槽位，shader 拿 0 VA 去
-  索引会 fault。D3D12 允许 null table（语义是"整张表都是 null"），需要一块零描述符页 + shader 侧判空，
-  属于 shader 后端改动，本轮没动。
+- ~~**null descriptor table**~~ **已实现**：设备在初始化时建两块 4KB 的零缓冲——
+  `null_buffer_`（全零，供访问）与 `null_descriptor_block_`（1024 个 32 字节描述符，每个的 resource 指针都
+  指向 `null_buffer_` 的 VA）。`Set*RootDescriptorTable` 收到空 handle、`Set*RootConstantBufferView` /
+  `ShaderResourceView` / `UnorderedAccessView` 收到 VA 0 时都改写为这两块里的地址。descriptor heap 侧
+  （`Create*View(nullptr, ...)`）同样处理：buffer 维度写零缓冲的 VA，texture 维度保持 resource id 0
+  （Metal 的 null texture，读返回 0）。Metal 对越界 buffer 读返回 0，所以 shader 无论怎么索引都拿到 0
+  而不是 fault。
 - **同一 encoder 内的 buffer RAW**：靠拆 pass 覆盖，代价是 GPU 侧的 tile memory 反复 load/store；真正的
   优化是在 encoder 内对具体资源发 `memoryBarrierWithResource`，需要资源级 barrier 追踪。
 - **Metal heap 的真 aliasing**：`AliasingBarrier` 现在保证顺序（前一个使用完成），但没有用

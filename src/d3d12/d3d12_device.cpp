@@ -340,6 +340,15 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   D3DKMT_HANDLE local_kmt_ = 0;
 
   /**
+   * Backing for null descriptors and null root views: a block of descriptors that
+   * all point at a zeroed buffer, so a shader can index it without faulting.
+   */
+  Rc<Buffer> null_descriptor_block_;
+  Rc<Buffer> null_buffer_;
+  uint64_t null_descriptor_address_ = 0;
+  uint64_t null_buffer_address_ = 0;
+
+  /**
    * PSO disk cache. `MTLBinaryArchive` is the only Metal facility that stores
    * compiled pipeline state, and it is keyed to the GPU and the OS build, so an
    * archive from another machine is rejected at open time and we fall back to a
@@ -397,6 +406,7 @@ public:
     format_inspector_.Inspect(GetMTLDevice());
 
     InitPipelineArchive();
+    InitNullResourceBlock();
     
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
@@ -2438,6 +2448,51 @@ public:
       return FormatCapability(0);
     return format_inspector_.textureCapabilities.at(Format);
   };
+
+  /**
+   * \brief Build the block that a null descriptor table or null root view uses.
+   *
+   * 4096 bytes of descriptors, every entry pointing at a 4096-byte zeroed
+   * buffer. Metal returns zero for out-of-bounds buffer reads, so binding a null
+   * resource yields zeros instead of a fault, which is the closest thing to the
+   * D3D12 "null resource" contract this backend can offer.
+   */
+  void
+  InitNullResourceBlock() {
+    constexpr uint64_t kBlockSize = 4096;
+    auto metal_device = GetMTLDevice();
+    Flags<BufferAllocationFlag> flags;
+
+    null_buffer_ = new Buffer(kBlockSize, metal_device);
+    null_buffer_->rename(null_buffer_->allocate(flags));
+    null_buffer_address_ = null_buffer_->current()->gpuAddress();
+    RegisterResidencyAndVA(null_buffer_->current());
+    memset(null_buffer_->current()->mappedMemory(0), 0, kBlockSize);
+
+    null_descriptor_block_ = new Buffer(kBlockSize, metal_device);
+    null_descriptor_block_->rename(null_descriptor_block_->allocate(flags));
+    null_descriptor_address_ = null_descriptor_block_->current()->gpuAddress();
+    RegisterResidencyAndVA(null_descriptor_block_->current());
+
+    auto *entries = reinterpret_cast<uint64_t *>(null_descriptor_block_->current()->mappedMemory(0));
+    const auto count = kBlockSize / 32;
+    for (unsigned i = 0; i < count; i++) {
+      entries[i * 4 + 0] = null_buffer_address_; /* resource pointer */
+      entries[i * 4 + 1] = 0;                    /* metadata */
+      entries[i * 4 + 2] = 0;                    /* counter pointer */
+      entries[i * 4 + 3] = 0;
+    }
+  }
+
+  uint64_t
+  GetNullDescriptorAddress() override {
+    return null_descriptor_address_;
+  }
+
+  uint64_t
+  GetNullBufferAddress() override {
+    return null_buffer_address_;
+  }
 
   D3DKMT_HANDLE
   GetLocalD3DKMT() override {

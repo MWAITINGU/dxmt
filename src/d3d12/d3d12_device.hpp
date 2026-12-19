@@ -253,6 +253,20 @@ public:
 
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
 
+  /**
+   * \brief Where a null descriptor table resolves to.
+   *
+   * D3D12 allows `Set*RootDescriptorTable` with an empty handle and
+   * `Set*RootConstantBufferView` / `ShaderResourceView` / `UnorderedAccessView`
+   * with address zero. A shader that indexes address zero faults, so both are
+   * redirected: the descriptor block's every 32-byte entry points at a zeroed
+   * buffer, and Metal returns zero for out-of-bounds buffer reads.
+   */
+  virtual uint64_t GetNullDescriptorAddress() = 0;
+
+  /** \brief The zeroed buffer every null descriptor points at. */
+  virtual uint64_t GetNullBufferAddress() = 0;
+
   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;

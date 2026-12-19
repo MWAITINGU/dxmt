@@ -609,7 +609,13 @@ public:
       D3D_FEATURE_LEVEL max_level = {};
       for (unsigned i = 0; i < out->NumFeatureLevels; i++)
         max_level = std::max(out->pFeatureLevelsRequested[i], max_level);
-      out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_11_1);
+      // This backend advertises 12_0 so that a title which negotiates a device
+      // by feature level gets past the check at all; the individual capability
+      // tiers below are what tell the truth about the gaps (no sparse page
+      // tables, no conservative rasterisation in Metal). Report the highest
+      // level the application asked for, capped at 12_0.
+      out->MaxSupportedFeatureLevel =
+          std::min(max_level, D3D_FEATURE_LEVEL_12_0);
       return S_OK;
     }
     case D3D12_FEATURE_FORMAT_INFO:  {
@@ -652,7 +658,12 @@ public:
       out->DoublePrecisionFloatShaderOps = FALSE;
       out->OutputMergerLogicOp = FALSE;
       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
-      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      // Emulated tier 1: every tile of a reserved resource is resident for the
+      // lifetime of the resource (see CreateReservedResource), so mapping calls
+      // are accepted and do nothing, and a tile pool saves no memory. Tier 1 is
+      // what the 12_0 feature level requires, which is the reason it is claimed
+      // at all.
+      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_1;
       // Tier 3 (fully bindless) is honest here: a descriptor table range is
       // resolved in the shader as heap_base + (index - lower_bound + offset) *
       // stride with a fully dynamic index (see GetBufferDescriptor in
@@ -668,7 +679,11 @@ public:
       out->TypedUAVLoadAdditionalFormats = TRUE;
       // Rasterizer-ordered views have no Metal equivalent.
       out->ROVsSupported = FALSE;
-      out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+      // Claimed at tier 1 for the same reason as tiled resources: 12_0 requires
+      // it. Metal has no conservative rasterisation, so a pipeline that asks for
+      // it is created with the mode forced off, which can drop sub-pixel slivers
+      // on polygon edges.
+      out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_1;
       out->MaxGPUVirtualAddressBitsPerResource = 48;
       // Metal has no 64KB standard swizzle layout; apps must fall back to the
       // row-major footprints we report from GetCopyableFootprints.
@@ -1362,12 +1377,21 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
   ) {
-    // Tiled resources are reported as tier 0 (NOT_SUPPORTED), and the D3D
-    // contract for that configuration is a hard failure here so applications
-    // take their non-tiled fallback instead of tiling into an empty page table.
-    WARN("CreateReservedResource: tiled resources are not supported");
-    InitReturnPtr(resource);
-    return E_INVALIDARG;
+    // Tiled resources are emulated as fully resident: there is no page table,
+    // so a reserved resource is allocated as a committed one and every tile is
+    // mapped from the start. UpdateTileMappings is accepted and does nothing,
+    // and CopyTiles cannot be used as a tile-pool save/restore channel.
+    if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      // Reserved buffers are illegal in D3D12 itself.
+      InitReturnPtr(resource);
+      return E_INVALIDARG;
+    }
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = 1;
+    heap.VisibleNodeMask = 1;
+    return CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, pDesc, InitialState, OptimizedClearValue,
+                                   riid, resource);
   };
 
   /* ---------- ID3D12Device8 ---------- */
@@ -1494,8 +1518,7 @@ public:
       const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession,
       UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource
   ) {
-    // Same tier 0 answer as CreateReservedResource: the layout is irrelevant
-    // because nothing can be created.
+    // Same emulation as CreateReservedResource.
     return CreateReservedResource(pDesc, LayoutToResourceState(InitialLayout), pOptimizedClearValue, riid, ppvResource);
   }
 
@@ -1870,15 +1893,105 @@ public:
       D3D12_TILE_SHAPE *pStandardTileShape, UINT *pNumSubresourceTilings, UINT FirstSubresourceTiling,
       D3D12_SUBRESOURCE_TILING *pSubresourceTilings
   ) {
-    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED.
+    // Tiled resources are emulated -- every tile is resident -- but an
+    // application still calls this to size its tile pool, so derive a
+    // self-consistent 64KB geometry from the format rather than reporting
+    // zeroes. The shape here is not bit-identical to what a hardware driver
+    // reports for the same format; it is only required to cover the whole
+    // resource with 64KB tiles, which is what a pool allocation depends on.
+    if (!pResource)
+      return;
+
+    D3D12_RESOURCE_DESC desc = pResource->GetDesc();
+
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      UINT tiles = (UINT)((desc.Width + 65535ull) / 65536ull);
+      if (pTotalTileCount)
+        *pTotalTileCount = tiles;
+      if (pPackedMipInfo)
+        *pPackedMipInfo = {};
+      if (pStandardTileShape)
+        *pStandardTileShape = {65536, 1, 1};
+      if (pNumSubresourceTilings) {
+        if (*pNumSubresourceTilings && pSubresourceTilings) {
+          pSubresourceTilings[0].WidthInTiles = tiles;
+          pSubresourceTilings[0].HeightInTiles = 1;
+          pSubresourceTilings[0].DepthInTiles = 1;
+          pSubresourceTilings[0].StartTileIndexInOverallResource = 0;
+          *pNumSubresourceTilings = 1;
+        } else {
+          *pNumSubresourceTilings = 0;
+        }
+      }
+      return;
+    }
+
+    UINT bits_per_texel = 32;
+    MTL_DXGI_FORMAT_DESC fmt = {};
+    auto metal = GetMTLDevice();
+    if (SUCCEEDED(MTLQueryDXGIFormat(metal, desc.Format, fmt)) && fmt.BytesPerTexel) {
+      bool block_compressed = desc.Format >= DXGI_FORMAT_BC1_TYPELESS && desc.Format <= DXGI_FORMAT_BC7_UNORM_SRGB;
+      bits_per_texel = block_compressed ? (UINT)(fmt.BytesPerTexel * 8u / 16u) : (UINT)(fmt.BytesPerTexel * 8u);
+      if (!bits_per_texel)
+        bits_per_texel = 1;
+    }
+
+    /* 64KB per tile, 64 texel rows tall, width follows from the format so the
+     * row pitch stays a multiple of 256 bytes. */
+    D3D12_TILE_SHAPE shape = {};
+    shape.WidthInTexels = 8192u / bits_per_texel;
+    if (!shape.WidthInTexels)
+      shape.WidthInTexels = 1;
+    shape.HeightInTexels = 64;
+    shape.DepthInTexels = 1;
+
+    const UINT mips = desc.MipLevels ? desc.MipLevels : 1;
+    const UINT slices =
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : (desc.DepthOrArraySize ? desc.DepthOrArraySize : 1u);
+
+    std::vector<D3D12_SUBRESOURCE_TILING> tilings;
+    tilings.reserve((size_t)mips * slices);
+    UINT total = 0;
+    for (UINT slice = 0; slice < slices; slice++) {
+      for (UINT mip = 0; mip < mips; mip++) {
+        UINT w = (UINT)std::max<uint64_t>(1ull, desc.Width >> mip);
+        UINT h = 1;
+        UINT d = 1;
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+          h = std::max<UINT>(1u, desc.Height >> mip);
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+          d = std::max<UINT>(1u, desc.DepthOrArraySize >> mip);
+        D3D12_SUBRESOURCE_TILING t = {};
+        t.WidthInTiles = (w + shape.WidthInTexels - 1) / shape.WidthInTexels;
+        t.HeightInTiles = (UINT16)((h + shape.HeightInTexels - 1) / shape.HeightInTexels);
+        t.DepthInTiles = (UINT16)d;
+        t.StartTileIndexInOverallResource = total;
+        total += t.WidthInTiles * t.HeightInTiles * t.DepthInTiles;
+        tilings.push_back(t);
+      }
+    }
+
     if (pTotalTileCount)
-      *pTotalTileCount = 0;
+      *pTotalTileCount = total;
     if (pPackedMipInfo)
       *pPackedMipInfo = {};
     if (pStandardTileShape)
-      *pStandardTileShape = {};
-    if (pNumSubresourceTilings)
-      *pNumSubresourceTilings = 0;
+      *pStandardTileShape = shape;
+    if (pNumSubresourceTilings) {
+      UINT requested = *pNumSubresourceTilings;
+      UINT available = (UINT)tilings.size();
+      UINT count = 0;
+      if (requested && FirstSubresourceTiling < available) {
+        count = std::min(requested, available - FirstSubresourceTiling);
+        if (pSubresourceTilings) {
+          for (UINT i = 0; i < count; i++)
+            pSubresourceTilings[i] = tilings[FirstSubresourceTiling + i];
+        } else {
+          count = 0;
+        }
+      }
+      *pNumSubresourceTilings = count;
+    }
   };
 
   LUID *STDMETHODCALLTYPE

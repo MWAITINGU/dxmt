@@ -16,7 +16,8 @@
    - 改动涉及的翻译单元逐个用 mingw 编译通过
    - `src/dxmt/dxmt_command.metal` 用 `xcrun metal` 编译通过
    
-   **没有任何真实游戏或 D3D12 样例在本分支上运行过**，因此运行时正确性、性能、稳定性全部未知。
+   **没有任何真实游戏在本分支上运行过**；仓内自带的 `dx12_smoke` / `dx12_render` 两个无窗口测试
+   也尚未在本分支上跑通过，因此运行时正确性、性能、稳定性仍然全部未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
 
@@ -50,17 +51,45 @@
 | 特性查询 | 38 个 `CheckFeatureSupport` 能力项（上游 18 个），格式查询走真实 Metal 格式表 |
 | 创建入口 | `CreateCommandList1`、`CreateCommittedResource1/2/3`、`CreateHeap1`、`CreateReservedResource(1)`、`CreatePlacedResource2`、lifetime tracker、shader cache session |
 | 能力标志 | `OPTIONS1.WaveOps = TRUE`（airconv 已支持 SM6.0 wave），`ResourceBindingTier = TIER_3` |
+| 特性协商 | 最高报 `D3D_FEATURE_LEVEL_12_0`（此前是 11_1，任何 DX12 游戏都会在协商阶段退场）；`TiledResourcesTier = 1`、`ConservativeRasterizationTier = 1` 是为了满足 12_0 的规范要求而**声明**的，实现见下 |
 | 命令面 | 渲染通道（含 `ENDING_ACCESS_TYPE_DISCARD` → Metal `dontCare` 存储动作）、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
 | 查询与调试 | 时间戳真实现（边界采样 + `resolveCounters`）、流水线统计解析链、PIX 调试标记端到端 |
 | 同步 | 多围栏等待 `SetEventOnMultipleFenceCompletion`（每围栏一个临时事件 + 桥接线程，支持 ALL/ANY） |
 | 新 API | 共享句柄（进程内快路径 + KMT/bootstrap 真跨进程）、PSO 缓存（内存库 + `MTLBinaryArchive` 磁盘归档 + 带环境指纹的库 blob） |
 | 构建 | arm64ec 交叉构建可从 CI 稳定产出 `d3d12.dll` |
 
+## 怎么自测
+
+两个无窗口程序，都在 arm64ec CI 产物里（`build/tests/d3d12/`）：
+
+- `dx12_smoke.exe` —— 11 个 API 级用例（设备接口、特性查询、资源、清屏读回、画三角形、时间戳、
+  bundle、PSO 库、共享句柄、按名共享、屏障）。退出码 = 失败数，0 表示全过。
+- `dx12_render.exe` —— 先打印能力协商结果（feature level / shader model / 各 Tier / MSAA / UMA），
+  再画一个受光球体加带网格的地面（Blinn-Phong 高光、环境项、深度缓冲、距离雾），读回后检查
+  覆盖率、高光是否存在、光源是否在左侧、整体亮度是否既不黑也不过曝，并把结果写成
+  `dx12_render.ppm`（gamma 校正过，可直接看）。退出码同样是失败数。
+
+```
+wine dx12_render.exe
+```
+
+`dx12_render` 的第一项检查就是 `D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, ...)`：
+如果在当前构建上这一步就失败，说明特性协商还没拔到位，任何标题都不会走到渲染。
+
 ## 仍是桩，明确不支持
 
 DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader（`DispatchMesh`）、
-`SetPredication`、tiled resources（`CopyTiles` / `GetResourceTiling`）、meta command、
-protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
+`SetPredication`、meta command、protected resource session、
+`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
+
+tiled resources 是**模拟**而不是真支持：`CreateReservedResource` 直接分配一块 committed 资源，
+所以每个 tile 从一开始就常驻；`UpdateTileMappings` / `CopyTileMappings` 接受调用但不记录任何东西；
+`CopyTiles` 丢弃（tile pool 的保存/恢复通道读回的是旧内容）；`GetResourceTiling` 按格式推一个
+自洽的 64KB 几何（保证 `tile 数 × 64KB` 覆盖整个资源），这样应用算出来的 pool 大小不会偏小。
+省显存这个核心价值没有，只是让 tier 1 的调用链不崩、不返回错误。
+
+conservative rasterization 同样是声明的：PSO 里请求 `ON` 不会失败，但 Metal 没有对应能力，
+实际按普通光栅化执行，多边形边缘可能漏掉亚像素细缝。
 
 共享与 PSO 缓存的边界：
 
@@ -95,6 +124,7 @@ meson compile -C build
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-19 | 特性协商拔到 `FL_12_0`：feature level 上限从 11_1 改成 12_0，`TiledResourcesTier`/`ConservativeRasterizationTier` 报到 1（12_0 的规范要求）；配套把 `CreateReservedResource(1/2)` 改成分配 committed 资源、tile 映射调用改为接受空转、`GetResourceTiling` 按格式推 64KB 几何；新增 `tests/d3d12/dx12_render_test.cpp`（能力探测 + 球/地面/Blinn-Phong 光照/深度测试/PPM 输出） |
 | 2026-12-19 | null descriptor 补齐：设备建零缓冲 + 零描述符块（1024 项，每项指针指向零缓冲），空 descriptor table / VA 0 的 root CBV·SRV·UAV / `Create*View(nullptr)` 全部重定向过去，buffer 维度用零缓冲 VA、texture 维度用 resource id 0，Metal 越界读返回 0 |
 | 2026-12-19 | P0/P1 面核对并补齐：legacy `ResourceBarrier` 从"完全忽略"改为延迟拆 pass（transition/aliasing/UAV 三类都覆盖，encoder 边界的 fence 提供可见性），enhanced `Barrier` 同样拆 pass；修 12 处根参数槽越界判断（`>` → `>=`）；核对确认 root signature 全 8 个 Set\*Root\* 已实现、descriptor heap 走 GPU-resident buffer + VA（无需 argument buffer）、每队列独立 MTLCommandQueue、ExecuteIndirect 已有 GPU resolver |
 | 2026-12-19 | B 缺口补齐：共享 buffer（命名 section + `newBufferWithBytesNoCopy`，双端映射同一物理内存）、按名字跨进程打开（导出记录取代 NT 对象查找）、1D/3D 纹理导入；smoke 增加 `shared_by_name` 用例 |

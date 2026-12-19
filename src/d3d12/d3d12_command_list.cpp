@@ -1482,9 +1482,15 @@ public:
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
-    // Tiled resources are reported as TILED_RESOURCES_TIER_NOT_SUPPORTED, so a
-    // well behaved title never gets here; do not abort if one does.
-    WARN("CopyTiles: tiled resources are not supported, ignoring");
+    // Tiles are emulated as fully resident, so the resource already holds the
+    // data a tile pool would have held; there is nowhere for a copy to go. A
+    // save/restore channel through a linear buffer therefore reads back stale
+    // contents, which is the one visible difference from real tiled resources.
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      WARN("CopyTiles: tiled resources are emulated as fully resident, tile-pool copies are dropped");
+    }
   };
 
   void STDMETHODCALLTYPE ResolveSubresource(

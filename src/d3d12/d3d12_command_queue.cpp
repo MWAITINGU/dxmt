@@ -196,7 +196,15 @@ public:
       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
       D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    WARN("tiled resources are not supported, ignoring tile mapping update");
+    // Tiles are emulated as permanently resident (CreateReservedResource
+    // allocates a committed resource and never unmaps), so a mapping update has
+    // nothing to record: every tile already refers to the resource's own
+    // storage and a tile pool saves no memory.
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      WARN("UpdateTileMappings: tiled resources are emulated as fully resident, mapping updates are no-ops");
+    }
   };
 
   void STDMETHODCALLTYPE CopyTileMappings(
@@ -204,7 +212,11 @@ public:
       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    WARN("tiled resources are not supported, ignoring tile mapping update");
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      WARN("CopyTileMappings: tiled resources are emulated as fully resident, mapping updates are no-ops");
+    }
   };
 
   void STDMETHODCALLTYPE

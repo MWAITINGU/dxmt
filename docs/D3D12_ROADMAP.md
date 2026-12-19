@@ -374,7 +374,57 @@ buffer 参数、mesh 路径的 CPU 展开（`ExecuteIndirectMeshUnroll`）都在
   优化是在 encoder 内对具体资源发 `memoryBarrierWithResource`，需要资源级 barrier 追踪。
 - **Metal heap 的真 aliasing**：`AliasingBarrier` 现在保证顺序（前一个使用完成），但没有用
   `makeAliasingTexture`/`useHeap` 让 Metal 知道两块内存在同一 heap 上重叠。
-- `SetPredication`、tiled resources、mesh `DispatchMesh`、DXR 仍是桩。
+- `SetPredication`、mesh `DispatchMesh`、DXR 仍是桩。
+- tiled resources 从"桩"变成"模拟"（见 §3.6.4），它仍然是能力缺口，只是不再拒绝调用。
+
+### 3.6.4 特性协商：把 12_0 说出来，并把代价写清楚
+
+此前 `D3D12_FEATURE_FEATURE_LEVELS` 的最高值被夹在 `FL_11_1`。这是一个规范上诚实的回答，但
+现实中不存在 FL 11_1 的 D3D12 设备，所以任何按特性级别协商设备的标题都会在这里退场，后面的
+实现写得再全也没有机会被调用。
+
+改法：
+
+| 项 | 之前 | 现在 | 代价 |
+|---|---|---|---|
+| `MaxSupportedFeatureLevel` | `FL_11_1` | `FL_12_0` | 无实现代价，纯粹是协商 |
+| `TiledResourcesTier` | 0 | 1 | 12_0 强制要求；Metal 无页表，见下 |
+| `ConservativeRasterizationTier` | 0 | 1 | 12_0 强制要求；Metal 无保守光栅 |
+| `CreateReservedResource(1/2)` | `E_INVALIDARG` | 分配 committed 资源 | 不省显存 |
+| `UpdateTileMappings` / `CopyTileMappings` | WARN 忽略 | 接受，空转 | 映射无效 |
+| `CopyTiles` | WARN 忽略 | WARN 丢弃 | tile pool 保存/恢复读到旧内容 |
+| `GetResourceTiling` | 全 0 | 按格式推 64KB 几何 | 与参考驱动的 shape 不完全一致 |
+| `GetResourceTiling` 之外 | — | — | `MaxGPUVirtualAddressBitsPerResource` 仍是 48 |
+
+`GetResourceTiling` 的几何是"自洽优先"：tile 固定 64KB、64 texel 高，宽度由 `8192 / bits_per_texel`
+得出，保证 `总 tile 数 × 64KB ≥ 资源实际字节数`。参考驱动对同一格式给出的 shape 可能不同
+（例如块压缩格式按 4×4 块计算），但应用只用这些数字来算 tile pool 大小和 tile 索引，用本实现
+自己的 shape 算出来的结果是一致的。**宁可多分配，不少分配**。
+
+保守光栅化的近似：请求 `ON` 的 PSO 仍然创建成功，但 Metal 侧按普通光栅化执行。语义差异是多边形
+边缘的亚像素细缝（本该被保守光栅覆盖的像素没被覆盖），对阴影体积、描边这类用法可见。
+
+`ConservRaster` 传 `D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON` 时**不报 WARN**（每帧刷屏无意义），
+差异只写在这里和 README。
+
+### 3.6.5 渲染测试 `dx12_render`
+
+`tests/d3d12/dx12_render_test.cpp`，无窗口，两段：
+
+1. **能力探测**：`FEATURE_LEVELS`、`SHADER_MODEL`、`D3D12_OPTIONS`（各 Tier、ROV、typed UAV、
+   heap tier、VA 位宽）、`GPU_VIRTUAL_ADDRESS_SUPPORT`、`ROOT_SIGNATURE`、`MSAA 4x`、`ARCHITECTURE`。
+   每一项都打一行，用来和上面那张表对照。
+2. **渲染**：512×512 R8G8B8A8 + D32_FLOAT，一张 CBV descriptor table 的根签名，程序化 UV 球
+   （64×32 段，平滑法线）+ 16×16 的地面 quad，VS/PS 走 `row_major` 矩阵 + Blinn-Phong
+   （diffuse + specular + ambient + 距离雾），地面在 PS 里画世界空间网格线，用第二份常量缓冲
+   的 `params.w` 切换表面。深度测试开着，剔除关掉（绕序不参与测试）。
+
+   读回后检查四件事：非背景像素占比 > 15%、存在 max luma > 0.9 的高光、球所在的中段左半比右半亮
+   （光源在左上）、全图平均亮度在 0.04~0.75 之间。结果另存 `dx12_render.ppm`（gamma 校正），
+   可以直接看。
+
+这四条没有一条是"正确"的充分条件，但一起失败说明后端连最基本的"画一个受光物体"都做不到。
+真正的正确性判定仍然只能用真实游戏。
 
 ### 3.5 DXR（C 档，单独立项）
 

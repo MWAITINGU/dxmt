@@ -685,6 +685,37 @@ struct WMTStencilAttachmentInfo {
   uint8_t clear_stencil;
 };
 
+enum WMTCounterSet : uint8_t {
+  WMTCounterSetTimestamp = 0,
+  WMTCounterSetStatistic = 1,
+};
+
+/**
+Where a device can take a counter sample. Apple GPUs only support
+`WMTCounterSamplingPointStageBoundary`, which pins a sample to the start or the end
+of an encoder; Intel/AMD Macs also support per-draw and per-dispatch boundaries.
+*/
+enum WMTCounterSamplingPoint : uint8_t {
+  WMTCounterSamplingPointStageBoundary = 0,
+  WMTCounterSamplingPointDrawBoundary = 1,
+  WMTCounterSamplingPointDispatchBoundary = 2,
+  WMTCounterSamplingPointBlitBoundary = 3,
+};
+
+/**
+A Metal pass samples counters through buffers that are *attached* to the pass
+descriptor; `sampleCountersInBuffer:atSampleIndex:` then selects one of them.
+`start/end_of_encoder_sample_index` are always `WMTCounterDontSample` here: DXMT
+samples at draw/dispatch boundaries, not at pass boundaries.
+*/
+#define WMTCounterDontSample (~0ull)
+
+struct WMTSampleBufferAttachmentInfo {
+  obj_handle_t sample_buffer;
+  uint64_t start_of_encoder_sample_index;
+  uint64_t end_of_encoder_sample_index;
+};
+
 struct WMTRenderPassInfo {
   struct WMTColorAttachmentInfo colors[8];
   struct WMTDepthAttachmentInfo depth;
@@ -696,6 +727,9 @@ struct WMTRenderPassInfo {
   uint32_t render_target_height;
   uint32_t render_target_width;
   obj_handle_t visibility_buffer;
+  struct WMTSampleBufferAttachmentInfo sample_buffer_attachments[4];
+  uint8_t sample_buffer_attachment_count;
+  uint8_t reserved[3];
 };
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info);
@@ -2084,16 +2118,23 @@ WINEMETAL_API void MTLCounterSampleBuffer_resolveCounterRange(
     obj_handle_t sample_buffer, uint32_t start, uint32_t len, void *data_out, uint64_t data_length
 );
 
-struct WMTSampleBufferAttachmentInfo {
-  obj_handle_t sample_buffer;
-  uint64_t start_of_encoder_sample_index;
-  uint64_t end_of_encoder_sample_index;
-};
-
 WINEMETAL_API obj_handle_t MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
     obj_handle_t cmdbuf, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
     uint64_t num_sample_buffer_attachments
 );
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, bool concurrent, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments
+);
+
+WINEMETAL_API obj_handle_t MTLCounterSampleBuffer_newBufferForSet(
+    obj_handle_t device, enum WMTCounterSet counter_set, uint32_t sample_count, bool shared
+);
+
+WINEMETAL_API bool MTLDevice_supportsCounterSet(obj_handle_t device, enum WMTCounterSet counter_set);
+
+WINEMETAL_API bool MTLDevice_supportsCounterSampling(obj_handle_t device, enum WMTCounterSamplingPoint point);
 
 enum WMTCommandBufferProperty : uint32_t {
   WMTCommandBufferPropertyKernelStartTime,

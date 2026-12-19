@@ -1344,3 +1344,53 @@ MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *gpu_timestamp, uint64_
   if (cpu_timestamp)
     *cpu_timestamp = params.cpu_timestamp;
 }
+
+WINEMETAL_API obj_handle_t
+MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf, bool concurrent, struct WMTSampleBufferAttachmentInfo *sample_buffer_attachments,
+    uint64_t num_sample_buffer_attachments) {
+  struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers params;
+  params.cmdbuf = cmdbuf;
+  params.concurrent = concurrent;
+  WMT_MEMPTR_SET(params.attachments, sample_buffer_attachments);
+  params.num_attachments = num_sample_buffer_attachments;
+  params.ret = 0;
+  UNIX_CALL(147, &params);
+  return params.ret;
+}
+
+WINEMETAL_API obj_handle_t
+MTLCounterSampleBuffer_newBufferForSet(
+    obj_handle_t device, enum WMTCounterSet counter_set, uint32_t sample_count, bool shared) {
+  struct unixcall_mtlcountersamplebuffer_newbufferforset params;
+  params.device = device;
+  params.counter_set = counter_set;
+  params.sample_count = sample_count;
+  params.shared = shared;
+  params.reserved = 0;
+  params.ret = 0;
+  UNIX_CALL(148, &params);
+  return params.ret;
+}
+
+WINEMETAL_API bool
+MTLDevice_supportsCounterSet(obj_handle_t device, enum WMTCounterSet counter_set) {
+  struct unixcall_mtldevice_supportscounterset params;
+  params.device = device;
+  params.counter_set = counter_set;
+  params.reserved = 0;
+  params.ret_supported = false;
+  UNIX_CALL(149, &params);
+  return params.ret_supported;
+}
+
+WINEMETAL_API bool
+MTLDevice_supportsCounterSampling(obj_handle_t device, enum WMTCounterSamplingPoint point) {
+  struct unixcall_mtldevice_supportscountersampling params;
+  params.device = device;
+  params.point = point;
+  params.reserved = 0;
+  params.ret_supported = false;
+  UNIX_CALL(150, &params);
+  return params.ret_supported;
+}

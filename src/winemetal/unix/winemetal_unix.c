@@ -415,6 +415,24 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
 }
 
 static NTSTATUS
+_MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(void *obj) {
+  struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers *params = obj;
+  struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
+
+  MTLComputePassDescriptor *descriptor = [[MTLComputePassDescriptor alloc] init];
+  for (uint64_t i = 0; i < params->num_attachments && i < 4; i++) {
+    MTLComputePassSampleBufferAttachmentDescriptor *attachment = descriptor.sampleBufferAttachments[i];
+    attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)attachments[i].sample_buffer;
+    attachment.startOfEncoderSampleIndex = MTLCounterDontSample;
+    attachment.endOfEncoderSampleIndex = MTLCounterDontSample;
+  }
+
+  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->cmdbuf computeCommandEncoderWithDescriptor:descriptor];
+  [descriptor release];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
@@ -461,6 +479,20 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+
+  /* Counter sample buffers only produce samples when attached to the pass, and
+     DXMT samples at draw/dispatch boundaries, so no pass-boundary indices. */
+  if (info->sample_buffer_attachment_count) {
+    unsigned count = info->sample_buffer_attachment_count;
+    if (count > 4)
+      count = 4;
+    for (unsigned i = 0; i < count; i++) {
+      MTLRenderPassSampleBufferAttachmentDescriptor *attachment = descriptor.sampleBufferAttachments[i];
+      attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)info->sample_buffer_attachments[i].sample_buffer;
+      attachment.startOfEncoderSampleIndex = MTLCounterDontSample;
+      attachment.endOfEncoderSampleIndex = MTLCounterDontSample;
+    }
+  }
 
   if (info->tile_height && info->tile_width) {
     descriptor.tileWidth = info->tile_width;
@@ -2962,6 +2994,53 @@ _MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* The common counter set names are the only ones DXMT knows how to interpret. */
+static id<MTLCounterSet>
+_wmt_common_counter_set(id<MTLDevice> device, uint32_t which) {
+  NSString *wanted = which == 0 ? MTLCommonCounterSetTimestamp : MTLCommonCounterSetStatistic;
+  for (id<MTLCounterSet> counter_set in [device counterSets]) {
+    if ([counter_set.name isEqualToString:wanted])
+      return counter_set;
+  }
+  return nil;
+}
+
+static NTSTATUS
+_MTLCounterSampleBuffer_newBufferForSet(void *obj) {
+  struct unixcall_mtlcountersamplebuffer_newbufferforset *params = obj;
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+
+  id<MTLCounterSet> counter_set = _wmt_common_counter_set(device, params->counter_set);
+  if (!counter_set || !params->sample_count) {
+    params->ret = 0;
+    return STATUS_SUCCESS;
+  }
+
+  MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+  desc.counterSet = counter_set;
+  desc.sampleCount = params->sample_count;
+  desc.storageMode = params->shared ? MTLStorageModeShared : MTLStorageModePrivate;
+
+  NSError *error = nil;
+  params->ret = (obj_handle_t)[device newCounterSampleBufferWithDescriptor:desc error:&error];
+  [desc release];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_supportsCounterSet(void *obj) {
+  struct unixcall_mtldevice_supportscounterset *params = obj;
+  params->ret_supported = _wmt_common_counter_set((id<MTLDevice>)params->device, params->counter_set) != nil;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_supportsCounterSampling(void *obj) {
+  struct unixcall_mtldevice_supportscountersampling *params = obj;
+  params->ret_supported = [(id<MTLDevice>)params->device supportsCounterSampling:(MTLCounterSamplingPoint)params->point];
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *params = obj;
@@ -3433,6 +3512,10 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_sampleTimestamps,
+    &_MTLCommandBuffer_computeCommandEncoderWithSampleBuffers,
+    &_MTLCounterSampleBuffer_newBufferForSet,
+    &_MTLDevice_supportsCounterSet,
+    &_MTLDevice_supportsCounterSampling,
 };
 
 #ifndef DXMT_NATIVE
@@ -3584,5 +3667,9 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_sampleTimestamps,
+    &_MTLCommandBuffer_computeCommandEncoderWithSampleBuffers,
+    &_MTLCounterSampleBuffer_newBufferForSet,
+    &_MTLDevice_supportsCounterSet,
+    &_MTLDevice_supportsCounterSampling,
 };
 #endif

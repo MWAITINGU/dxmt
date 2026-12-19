@@ -201,6 +201,47 @@ desc = load(heap_base + idx)
 5. `SetPredication` 仍是 WARN 忽略：Metal 无条件渲染，要真正条件化必须在 GPU 上跑 runtime 编译的 compute（比较 + 参数改写）或 ICB 参数改写，成本远高于收益，暂不做。
 6. `ExecuteBundle` 只支持"bundle 内是纯图形或纯计算"的常见形态，且 bundle 里若改了根签名，父 list 的脏状态会被作废而不是精确恢复。
 
+### 3.4.3 计数器与查询的真实能力边界（2026-12-19，Tier3）
+
+第一版把时间戳当成"在 draw 边界采样"来写，这在 Apple GPU 上不成立。本机实测（Apple M4，macOS 27 SDK 头文件 + 现网设备）：
+
+| 能力 | 结果 |
+|---|---|
+| `MTLCounterSamplingPointAtStageBoundary` | **YES** |
+| `MTLCounterSamplingPointAtDrawBoundary` | NO |
+| `MTLCounterSamplingPointAtDispatchBoundary` | NO |
+| `MTLCounterSamplingPointAtBlitBoundary` | NO |
+| `device.counterSets` | 只有 `timestamp`（单个计数器 `GPUTimestamp`），**没有 `statistic`** |
+
+也就是说：
+
+1. **采样缓冲必须挂到 pass descriptor 上**，否则 `sampleCountersInBuffer`/`resolveCounters` 不产生样本。之前只发了采样命令、没挂附件，等于空跑。现在 `EncoderData` 记录每个 pass 用到哪些采样缓冲（最多 4 个），队列在创建 render/compute/blit 编码器时把它们挂上去。
+2. **Apple GPU 只能在编码器边界采样**。`SupportsPerCommandCounterSampling()` 在初始化时用 `supportsCounterSampling:` 判定；为 false 时：
+   - `BeginQuery(TIMESTAMP)` 之外的时间戳请求变成"本 pass 的 `endOfEncoderSampleIndex`"，随后 `ClosePassForCounterSample()` 立刻结束当前 pass，让样本落在查询点附近；
+   - 没有 pass 在录制时的请求延后为下一个 pass 的 `startOfEncoderSampleIndex`；
+   - 为 true 的机型（Intel/AMD Mac）仍走原来的 per-draw/per-dispatch 采样命令，样本落在精确调用点。
+3. **`resolveCounters` 的落点必须 256 字节对齐**，而 D3D12 只要求 8 字节。所以解析先写进 `gpu_heap_buffer_` 的 256 对齐暂存区，再用 blit 拷到调用方给的非对齐偏移。
+4. **PIPELINE_STATISTICS 在 Apple Silicon 上必然为 0**：没有 `statistic` 计数器集。代码里仍然保留了完整路径（blit `resolveCounters` 取原始样本 → 内置 kernel `cs_pipeline_statistics_resolve` 做差分并写成 `D3D12_QUERY_DATA_PIPELINE_STATISTICS` 布局 → blit 拷到目标），在暴露 `statistic` 集的 Intel/AMD Mac 上生效。
+5. 统计计数器字段映射（Metal `MTLCounterResultStatistic` → D3D12）：
+
+| D3D12 字段 | 来源 |
+|---|---|
+| `VSInvocations` | `vertexInvocations` |
+| `HSInvocations` | `tessellationInputPatches` |
+| `DSInvocations` | `postTessellationVertexInvocations` |
+| `CInvocations` | `clipperInvocations` |
+| `CPrimitives` | `clipperPrimitivesOut` |
+| `PSInvocations` | `fragmentInvocations` |
+| `CSInvocations` | `computeKernelInvocations` |
+| `IAPrimitives` | `clipperInvocations`（近似，Metal 无 IA 计数器） |
+| `IAVertices` / `GSInvocations` / `GSPrimitives` | 恒 0（Metal 无对应阶段计数器） |
+
+**代价与限制**
+
+- 边界采样意味着"每个时间戳查询会切一次 render pass"。D3D12 语义下这是合法的（load/store action 会保留附件内容），但对高频查询的标题有实测性能影响；这类用法本身是调试档。
+- 同一 pass 内连续两个查询会被折叠成该 pass 的 start/end 两个样本，中间点无法区分。
+- `fragmentsPassed` 目前没有映射到任何 D3D12 字段（D3D12 无对应项）。
+
 ### 3.5 DXR（C 档，单独立项）
 
 - BLAS/TLAS → `MTLAccelerationStructure`（一一对应）

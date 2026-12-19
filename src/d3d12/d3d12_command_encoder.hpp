@@ -20,6 +20,7 @@
 
 #include "dxmt_texture.hpp"
 #include "util_svector.hpp"
+#include <array>
 #include <cstdint>
 
 namespace dxmt {
@@ -37,6 +38,65 @@ enum class EncoderType {
 struct EncoderData {
   EncoderType type;
   EncoderData *next = nullptr;
+
+  /**
+  Metal only reports counter samples for sample buffers that were attached to the
+  pass, and a pass takes at most four of them. An encoder therefore records which
+  buffers it samples, plus the sample indices that must be taken at the encoder
+  boundaries: Apple GPUs cannot sample at a draw or dispatch boundary, so a sample
+  is pinned to `start_of_encoder_sample_index` or `end_of_encoder_sample_index`.
+  */
+  WMTSampleBufferAttachmentInfo counter_sample_buffers[4] = {};
+  uint8_t counter_sample_buffer_count = 0;
+
+  WMTSampleBufferAttachmentInfo *
+  FindCounterSampleBuffer(uint64_t sample_buffer) {
+    for (unsigned i = 0; i < counter_sample_buffer_count; i++)
+      if (counter_sample_buffers[i].sample_buffer == sample_buffer)
+        return &counter_sample_buffers[i];
+    if (counter_sample_buffer_count >= 4)
+      return nullptr;
+    auto &entry = counter_sample_buffers[counter_sample_buffer_count++];
+    entry.sample_buffer = sample_buffer;
+    entry.start_of_encoder_sample_index = WMTCounterDontSample;
+    entry.end_of_encoder_sample_index = WMTCounterDontSample;
+    return &entry;
+  }
+
+  void
+  NoteCounterSampleBuffer(uint64_t sample_buffer) {
+    if (sample_buffer)
+      FindCounterSampleBuffer(sample_buffer);
+  }
+
+  void
+  NoteCounterSampleBoundary(uint64_t sample_buffer, uint32_t index, bool at_pass_end) {
+    if (!sample_buffer)
+      return;
+    auto entry = FindCounterSampleBuffer(sample_buffer);
+    if (!entry)
+      return;
+    /* Both fields hold a sample *index*, not a range: Metal stores one sample at
+       the start of the encoder and one at its end. */
+    if (at_pass_end)
+      entry->end_of_encoder_sample_index = index;
+    else
+      entry->start_of_encoder_sample_index = index;
+  }
+};
+  uint8_t sample_buffer_count = 0;
+
+  void
+  NoteCounterSampleBuffer(uint64_t sample_buffer) {
+    if (!sample_buffer)
+      return;
+    for (unsigned i = 0; i < sample_buffer_count; i++) {
+      if (sample_buffers[i] == sample_buffer)
+        return;
+    }
+    if (sample_buffer_count < sample_buffers.size())
+      sample_buffers[sample_buffer_count++] = sample_buffer;
+  }
 };
 
 struct ClearEncoderData : EncoderData {

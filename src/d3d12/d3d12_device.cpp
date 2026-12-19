@@ -187,6 +187,14 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   InternalCommandLibrary command_library;
   FormatCapabilityInspector format_inspector_;
 
+  /**
+   * Converts two raw statistic counter samples into a D3D12 pipeline statistics
+   * delta on the GPU timeline. Null when the kernel is unavailable.
+   */
+  WMT::Reference<WMT::ComputePipelineState> pso_pipeline_statistics_resolve_;
+
+  bool supports_per_command_counter_sampling_ = false;
+
   D3D_FEATURE_LEVEL min_feature_level_;
 
 public:
@@ -212,6 +220,27 @@ public:
     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
 
     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+
+    /**
+    Apple GPUs expose only MTLCounterSamplingPointAtStageBoundary, so a sample can
+    only be taken at an encoder boundary; Intel/AMD Macs sample at draw and dispatch
+    boundaries, which lets a sample land exactly where D3D12 asked for it.
+    */
+    supports_per_command_counter_sampling_ =
+        GetMTLDevice().supportsCounterSampling(WMTCounterSamplingPointDrawBoundary) ||
+        GetMTLDevice().supportsCounterSampling(WMTCounterSamplingPointDispatchBoundary);
+
+    {
+      auto lib = command_library.getLibrary();
+      auto fn = lib ? lib.newFunction("cs_pipeline_statistics_resolve") : WMT::Reference<WMT::Function>();
+      if (fn) {
+        WMT::Reference<WMT::Error> pso_err;
+        pso_pipeline_statistics_resolve_ = GetMTLDevice().newComputePipelineState(fn, pso_err);
+      }
+      if (!pso_pipeline_statistics_resolve_)
+        WARN("d3d12: cs_pipeline_statistics_resolve is unavailable, "
+             "pipeline statistics will resolve to zero");
+    }
 
     return S_OK;
   };
@@ -1977,6 +2006,16 @@ public:
   InternalCommandLibrary &
   GetLib() {
     return command_library;
+  }
+
+  WMT::ComputePipelineState
+  GetPipelineStatisticsResolvePSO() override {
+    return pso_pipeline_statistics_resolve_;
+  }
+
+  bool
+  SupportsPerCommandCounterSampling() override {
+    return supports_per_command_counter_sampling_;
   }
 
   virtual FormatCapability

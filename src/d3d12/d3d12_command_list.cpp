@@ -248,8 +248,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   /* Markers issued before any encoder exists, replayed on encoder start. */
   std::vector<std::pair<DebugMarkerKind, std::string>> pending_debug_markers_;
 
-  /* Timestamp samples requested between passes, replayed on encoder start. */
-  std::vector<std::pair<uint64_t, uint32_t>> pending_timestamp_samples_;
+  /* Counter samples requested between passes, replayed on encoder start. */
+  std::vector<std::pair<uint64_t, uint32_t>> pending_counter_samples_;
 
   /* Warn only once about pipeline statistics reporting zeros. */
   bool warned_pipeline_statistics_ = false;
@@ -265,7 +265,7 @@ public:
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pending_debug_markers_.clear();
-    pending_timestamp_samples_.clear();
+    pending_counter_samples_.clear();
     pso_graphics_ = nullptr;
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
@@ -409,7 +409,7 @@ public:
     if (list_current_encoder_type_ == EncoderType::Render)
       vro_state_.beginEncoder();
     FlushPendingDebugMarkers();
-    FlushPendingTimestampSamples();
+    FlushPendingCounterSamples();
     return encoder;
   }
 
@@ -512,49 +512,70 @@ public:
   }
 
   /**
-   * \brief Record a timestamp sample into the encoder stream.
+   * \brief Record a counter sample into the encoder stream.
    *
-   * Metal samples counters from render and compute encoders only, so a sample
-   * requested while no pass is open is deferred to the next one: the value lands
-   * at the next pass boundary instead of exactly at the call site.
+   * Where the GPU samples at draw/dispatch boundaries the sample is encoded at the
+   * call site. Apple GPUs only sample at stage boundaries, so the sample is instead
+   * pinned to the encoder start (`at_pass_end == false`) or end (`at_pass_end`), and
+   * the caller ends the pass right after an end sample so the boundary lands where
+   * the query was recorded. Counters are also only reported for buffers attached to
+   * the pass, so the buffer is recorded on the encoder either way.
    */
   void
-  EmitTimestampSample(uint64_t sample_buffer, uint32_t index, bool allow_defer = true) {
+  EmitCounterSample(uint64_t sample_buffer, uint32_t index, bool at_pass_end = false, bool allow_defer = true) {
     if (!sample_buffer)
       return;
     auto current = allocator_->encoder_current;
     EncoderType type = current ? current->type : EncoderType::Null;
-    if (type == EncoderType::Render) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_sample_counters>();
-      ::memset(&cmd, 0, sizeof(cmd));
-      cmd.type = WMTRenderCommandSampleCounters;
-      cmd.sample_buffer = sample_buffer;
-      cmd.sample_index = index;
-      return;
-    }
-    if (type == EncoderType::Compute) {
-      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_sample_counters>();
-      ::memset(&cmd, 0, sizeof(cmd));
-      cmd.type = WMTComputeCommandSampleCounters;
-      cmd.sample_buffer = sample_buffer;
-      cmd.sample_index = index;
+    if (type == EncoderType::Render || type == EncoderType::Compute) {
+      if (!device_->SupportsPerCommandCounterSampling()) {
+        current->NoteCounterSampleBoundary(sample_buffer, index, at_pass_end);
+        return;
+      }
+      current->NoteCounterSampleBuffer(sample_buffer);
+      if (type == EncoderType::Render) {
+        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_sample_counters>();
+        ::memset(&cmd, 0, sizeof(cmd));
+        cmd.type = WMTRenderCommandSampleCounters;
+        cmd.sample_buffer = sample_buffer;
+        cmd.sample_index = index;
+      } else {
+        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_sample_counters>();
+        ::memset(&cmd, 0, sizeof(cmd));
+        cmd.type = WMTComputeCommandSampleCounters;
+        cmd.sample_buffer = sample_buffer;
+        cmd.sample_index = index;
+      }
       return;
     }
     if (allow_defer)
-      pending_timestamp_samples_.emplace_back(sample_buffer, index);
+      pending_counter_samples_.emplace_back(sample_buffer, index);
+  }
+
+  /**
+   * \brief Finish the current pass so a boundary sample lands here.
+   *
+   * Only used on devices without per-command sampling. Ending the pass is what makes
+   * the sample meaningful: the value is taken as the encoder completes, i.e. right
+   * after the work the query covers.
+   */
+  void
+  ClosePassForCounterSample() {
+    if (!device_->SupportsPerCommandCounterSampling() && list_current_encoder_type_ == EncoderType::Render)
+      EndCommandListPass();
   }
 
   void
-  FlushPendingTimestampSamples() {
-    if (pending_timestamp_samples_.empty())
+  FlushPendingCounterSamples() {
+    if (pending_counter_samples_.empty())
       return;
     auto current = allocator_->encoder_current;
     if (!current || (current->type != EncoderType::Render && current->type != EncoderType::Compute))
       return;
-    auto pending = std::move(pending_timestamp_samples_);
-    pending_timestamp_samples_.clear();
+    auto pending = std::move(pending_counter_samples_);
+    pending_counter_samples_.clear();
     for (auto &sample : pending)
-      EmitTimestampSample(sample.first, sample.second, false);
+      EmitCounterSample(sample.first, sample.second, false, false);
   }
 
   void
@@ -2022,6 +2043,13 @@ public:
       // and keeping it silent avoids aborting titles that call both.
       break;
     }
+    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: {
+      // Statistic counters are absolute per pass, so the BeginQuery sample is what
+      // makes the delta possible: slot i owns samples 2*i (begin) and 2*i+1 (end).
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      EmitCounterSample(heap->statistic_sample_buffer_handle, Index * 2);
+      break;
+    }
     default: {
       DEBUG("BeginQuery ", Type);
       break;
@@ -2042,7 +2070,14 @@ public:
     }
     case D3D12_QUERY_TYPE_TIMESTAMP: {
       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
-      EmitTimestampSample(heap->counter_sample_buffer_handle, Index);
+      EmitCounterSample(heap->counter_sample_buffer_handle, Index, true);
+      ClosePassForCounterSample();
+      break;
+    }
+    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: {
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      EmitCounterSample(heap->statistic_sample_buffer_handle, Index * 2 + 1, true);
+      ClosePassForCounterSample();
       break;
     }
     default: {
@@ -2092,13 +2127,32 @@ public:
         return;
       auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
       if (heap->counter_sample_buffer_handle) {
+        /**
+        `resolveCounters` demands a destination offset aligned to the constant buffer
+        alignment (256 bytes on Apple GPUs), while D3D12 only requires 8. Resolve into
+        a scratch region of the GPU heap and let a plain buffer copy land the values at
+        the offset the caller asked for.
+        */
+        auto [_unused, scratch] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * QueryCount, 256);
+        // resolveCounters needs the sample buffer attached to the blit pass.
+        allocator_->encoder_current->NoteCounterSampleBuffer(heap->counter_sample_buffer_handle);
         auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_resolvecounters>();
+        ::memset(&cmd, 0, sizeof(cmd));
         cmd.type = WMTBlitCommandResolveCounters;
         cmd.sample_buffer = heap->counter_sample_buffer_handle;
         cmd.start = StartIndex;
         cmd.len = QueryCount;
-        cmd.dst_buffer = Dst->buffer->current()->buffer();
-        cmd.dst_offset = AlignedDstBufferOffset;
+        cmd.dst_buffer = allocator_->gpu_heap_buffer_;
+        cmd.dst_offset = scratch;
+
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        ::memset(&cmd_cp, 0, sizeof(cmd_cp));
+        cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+        cmd_cp.src = allocator_->gpu_heap_buffer_;
+        cmd_cp.src_offset = scratch;
+        cmd_cp.dst = Dst->buffer->current()->buffer();
+        cmd_cp.dst_offset = AlignedDstBufferOffset;
+        cmd_cp.copy_length = sizeof(uint64_t) * QueryCount;
       } else {
         // No timestamp counters on this device: hand back zeros instead of
         // whatever the readback buffer happened to contain.
@@ -2112,27 +2166,98 @@ public:
       return;
     }
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS) {
-      /**
-      Metal exposes stage utilization through `MTLCommonCounterSetStatistic`, but
-      those samples are absolute values per pass boundary while D3D12 reports the
-      delta between BeginQuery and EndQuery over an arbitrary command range.
-      Differencing them needs a compute kernel on the GPU timeline, which does not
-      exist yet, so the slots are zeroed: tools read "no work" instead of stale
-      memory, and the gap is documented in docs/D3D12_ROADMAP.md.
-      */
-      if (!warned_pipeline_statistics_) {
-        WARN("ResolveQueryData: pipeline statistics are not computed yet, resolving to zero");
-        warned_pipeline_statistics_ = true;
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
+      auto pso = device_->GetPipelineStatisticsResolvePSO();
+
+      if (!heap->statistic_sample_buffer_handle || !pso.handle) {
+        /**
+        No statistic counter set, or the built-in resolve kernel failed to build:
+        hand back zeros rather than stale memory. Tools then read "no work".
+        */
+        if (!warned_pipeline_statistics_) {
+          WARN("ResolveQueryData: pipeline statistics are unavailable on this device, "
+               "resolving to zero");
+          warned_pipeline_statistics_ = true;
+        }
+        if (!PreBlit())
+          return;
+        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+        ::memset(&cmd, 0, sizeof(cmd));
+        cmd.type = WMTBlitCommandFillBuffer;
+        cmd.buffer = Dst->buffer->current()->buffer();
+        cmd.offset = AlignedDstBufferOffset;
+        cmd.length = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * QueryCount;
+        cmd.value = 0;
+        return;
       }
+
+      /**
+      Step 1, on the blit encoder: resolve the 2*QueryCount raw statistic samples
+      into a scratch region of the GPU heap. `MTLCounterResultStatistic` is 8 uint64
+      per sample, so a slot needs 16 counters.
+      */
+      const size_t raw_stride = 16 * sizeof(uint64_t);
+      auto [_unused, raw_offset] = allocator_->AllocateGPUHeap(raw_stride * QueryCount, 256);
+
       if (!PreBlit())
         return;
-      auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
-      auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-      cmd.type = WMTBlitCommandFillBuffer;
-      cmd.buffer = Dst->buffer->current()->buffer();
-      cmd.offset = AlignedDstBufferOffset;
-      cmd.length = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * QueryCount;
-      cmd.value = 0;
+      allocator_->encoder_current->NoteCounterSampleBuffer(heap->statistic_sample_buffer_handle);
+      auto &cmd_resolve = allocator_->EncodeBlitCommand<wmtcmd_blit_resolvecounters>();
+      ::memset(&cmd_resolve, 0, sizeof(cmd_resolve));
+      cmd_resolve.type = WMTBlitCommandResolveCounters;
+      cmd_resolve.sample_buffer = heap->statistic_sample_buffer_handle;
+      cmd_resolve.start = StartIndex * 2;
+      cmd_resolve.len = QueryCount * 2;
+      cmd_resolve.dst_buffer = allocator_->gpu_heap_buffer_;
+      cmd_resolve.dst_offset = raw_offset;
+
+      /**
+      Step 2, on a compute pass: subtract the two samples and write the D3D12 layout.
+      One threadgroup per query slot.
+      */
+      /* The kernel writes to another 256-aligned scratch slot, and a blit copy moves
+         the payload to whatever (8-byte aligned) offset the caller passed. */
+      const size_t out_stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+      auto [_unused2, out_offset] = allocator_->AllocateGPUHeap(out_stride * QueryCount, 256);
+
+      StartCommandListPass<ComputeEncoderData>();
+
+      auto &cmd_raw = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      ::memset(&cmd_raw, 0, sizeof(cmd_raw));
+      cmd_raw.type = WMTComputeCommandSetBuffer;
+      cmd_raw.index = 0;
+      cmd_raw.buffer = allocator_->gpu_heap_buffer_;
+      cmd_raw.offset = raw_offset;
+
+      auto &cmd_dst = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      ::memset(&cmd_dst, 0, sizeof(cmd_dst));
+      cmd_dst.type = WMTComputeCommandSetBuffer;
+      cmd_dst.index = 1;
+      cmd_dst.buffer = allocator_->gpu_heap_buffer_;
+      cmd_dst.offset = out_offset;
+
+      auto &cmd_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+      ::memset(&cmd_pso, 0, sizeof(cmd_pso));
+      cmd_pso.type = WMTComputeCommandSetPSO;
+      cmd_pso.pso = pso.handle;
+      cmd_pso.threadgroup_size = {1, 1, 1};
+
+      auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+      ::memset(&cmd_dispatch, 0, sizeof(cmd_dispatch));
+      cmd_dispatch.type = WMTComputeCommandDispatch;
+      cmd_dispatch.size = {QueryCount, 1, 1};
+
+      if (!PreBlit())
+        return;
+      auto &cmd_copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+      ::memset(&cmd_copy, 0, sizeof(cmd_copy));
+      cmd_copy.type = WMTBlitCommandCopyFromBufferToBuffer;
+      cmd_copy.src = allocator_->gpu_heap_buffer_;
+      cmd_copy.src_offset = out_offset;
+      cmd_copy.dst = Dst->buffer->current()->buffer();
+      cmd_copy.dst_offset = AlignedDstBufferOffset;
+      cmd_copy.copy_length = out_stride * QueryCount;
       return;
     }
     DEBUG("ResolveQueryData ", Type);

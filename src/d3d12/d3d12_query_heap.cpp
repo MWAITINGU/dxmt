@@ -55,9 +55,22 @@ public:
       }
       break;
     }
-    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: {
       query_size = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+      /* Metal reports statistic counters as absolute per-pass values, so a D3D12
+         delta needs the sample taken at BeginQuery and the one taken at EndQuery:
+         two slots per query, resolved on the CPU in ResolveQueryData. */
+      auto sample_count = pDesc->Count * 2;
+      statistic_sample_buffer =
+          device_->GetMTLDevice().newCounterSampleBuffer(WMTCounterSetStatistic, sample_count, true);
+      if (!statistic_sample_buffer) {
+        WARN("MTLD3D12QueryHeapImpl: device exposes no statistic counter set, "
+             "pipeline statistics will resolve to zero");
+      } else {
+        statistic_sample_buffer_handle = (uint64_t)statistic_sample_buffer.handle;
+      }
       break;
+    }
     default:
       break;
     }

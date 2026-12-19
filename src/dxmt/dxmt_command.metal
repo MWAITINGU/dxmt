@@ -671,3 +671,44 @@ struct DXMTOcclusionQueryResolveInfo {
   *info.resolve_dst = ulong2(accum, !!accum);
   return;
 }
+
+/**
+ D3D12 pipeline statistics are a delta between BeginQuery and EndQuery, while Metal
+ reports the absolute statistic counters of a pass. The blit encoder resolves the
+ two raw `MTLCounterResultStatistic` samples per slot into a GPU buffer; this kernel
+ subtracts them and lays the result out as `D3D12_QUERY_DATA_PIPELINE_STATISTICS`
+ (11 x uint64, in declaration order).
+
+ `MTLCounterResultStatistic` order: tessellationInputPatches, vertexInvocations,
+ postTessellationVertexInvocations, clipperInvocations, clipperPrimitivesOut,
+ fragmentInvocations, fragmentsPassed, computeKernelInvocations.
+
+ Metal has no input-assembler or geometry-shader counters, so IAVertices and the
+ GS fields stay zero and IAPrimitives borrows the clipper invocation count as the
+ closest available proxy for "primitives that entered the pipeline".
+ */
+[[kernel]] void cs_pipeline_statistics_resolve(
+  uint id [[threadgroup_position_in_grid]],
+  device const ulong *raw [[buffer(0)]],
+  device ulong *dst [[buffer(1)]]
+) {
+  device const ulong *before = raw + id * 16;
+  device const ulong *after = before + 8;
+  device ulong *out = dst + id * 11;
+
+  ulong d[8];
+  for (uint i = 0; i < 8; i++)
+    d[i] = after[i] - before[i];
+
+  out[0] = 0;      // IAVertices
+  out[1] = d[3];   // IAPrimitives <- clipperInvocations
+  out[2] = d[1];   // VSInvocations
+  out[3] = 0;      // GSInvocations
+  out[4] = 0;      // GSPrimitives
+  out[5] = d[3];   // CInvocations
+  out[6] = d[4];   // CPrimitives
+  out[7] = d[5];   // PSInvocations
+  out[8] = d[0];   // HSInvocations <- tessellationInputPatches
+  out[9] = d[2];   // DSInvocations <- postTessellationVertexInvocations
+  out[10] = d[7];  // CSInvocations
+}

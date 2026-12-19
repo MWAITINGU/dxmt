@@ -315,6 +315,13 @@ public:
             if (data->use_visibility_result)
               render_pass_info.visibility_buffer = visibility_buffer;
           }
+          /* Counter samples only exist for buffers attached to the pass. On Apple
+             GPUs the sample indices are the pass boundaries the command list pinned
+             the queries to; elsewhere both indices stay WMTCounterDontSample and the
+             samples are taken by the per-draw command in the stream. */
+          for (unsigned i = 0; i < data->counter_sample_buffer_count && i < 4; i++)
+            render_pass_info.sample_buffer_attachments[i] = data->counter_sample_buffers[i];
+          render_pass_info.sample_buffer_attachment_count = data->counter_sample_buffer_count;
           if (data->cmd_prepass_tail->type != WMTComputeCommandNop) {
             auto encoder = cmdbuf.computeCommandEncoder(false);
             encoder.waitForFence(fence_);
@@ -331,7 +338,11 @@ public:
         }
         case EncoderType::Blit: {
           auto data = static_cast<BlitEncoderData *>(current);
-          auto encoder = cmdbuf.blitCommandEncoder();
+          auto encoder = data->counter_sample_buffer_count
+                             ? cmdbuf.blitCommandEncoderWithSampleBuffers(
+                                   data->counter_sample_buffers, data->counter_sample_buffer_count
+                               )
+                             : cmdbuf.blitCommandEncoder();
           encoder.waitForFence(fence_);
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_);
@@ -340,7 +351,9 @@ public:
         }
         case EncoderType::Compute: {
           auto data = static_cast<ComputeEncoderData *>(current);
-          auto encoder = cmdbuf.computeCommandEncoder(false);
+          auto encoder = cmdbuf.computeCommandEncoder(
+              false, data->counter_sample_buffers, data->counter_sample_buffer_count
+          );
           encoder.waitForFence(fence_);
           encoder.encodeCommands(&data->cmd_head);
           encoder.updateFence(fence_);

@@ -148,6 +148,13 @@ public:
    */
   WMT::Reference<WMT::CounterSampleBuffer> counter_sample_buffer;
   uint64_t counter_sample_buffer_handle = 0;
+  /**
+   * Backs `D3D12_QUERY_TYPE_PIPELINE_STATISTICS`. Two samples per slot: the state
+   * at BeginQuery and at EndQuery. Null when the device exposes no statistic
+   * counter set, in which case the slots resolve to zero.
+   */
+  WMT::Reference<WMT::CounterSampleBuffer> statistic_sample_buffer;
+  uint64_t statistic_sample_buffer_handle = 0;
 };
 
 class MTLD3D12PipelineState : public ID3D12PipelineState {
@@ -212,6 +219,19 @@ public:
   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;
+
+  /**
+   * Built from the internal `cs_pipeline_statistics_resolve` kernel; null when the
+   * kernel could not be built, in which case pipeline statistics resolve to zero.
+   */
+  virtual WMT::ComputePipelineState GetPipelineStatisticsResolvePSO() = 0;
+
+  /**
+   * Whether counters can be sampled at a draw or dispatch boundary, i.e. exactly at
+   * the call site. Apple GPUs answer no: only stage-boundary sampling is available,
+   * so a sample is pinned to the start or the end of an encoder instead.
+   */
+  virtual bool SupportsPerCommandCounterSampling() = 0;
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
 

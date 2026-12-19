@@ -379,6 +379,37 @@ struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers {
   obj_handle_t ret;
 };
 
+struct unixcall_mtlcommandbuffer_computecommandencoderwithsamplebuffers {
+  obj_handle_t cmdbuf;
+  bool concurrent;
+  struct WMTMemoryPointer attachments;
+  uint64_t num_attachments;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtlcountersamplebuffer_newbufferforset {
+  obj_handle_t device;
+  uint32_t counter_set;
+  uint32_t sample_count;
+  uint32_t shared;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_mtldevice_supportscounterset {
+  obj_handle_t device;
+  uint32_t counter_set;
+  uint32_t reserved;
+  bool ret_supported;
+};
+
+struct unixcall_mtldevice_supportscountersampling {
+  obj_handle_t device;
+  uint32_t point;
+  uint32_t reserved;
+  bool ret_supported;
+};
+
 struct unixcall_mtldevice_newresidencyset {
   obj_handle_t device;
   uint64_t init_capacity;

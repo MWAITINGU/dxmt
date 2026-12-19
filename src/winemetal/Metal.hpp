@@ -699,6 +699,15 @@ public:
     return ComputeCommandEncoder{MTLCommandBuffer_computeCommandEncoder(handle, concurrent)};
   }
 
+  ComputeCommandEncoder
+  computeCommandEncoder(bool concurrent, WMTSampleBufferAttachmentInfo *attachments, uint64_t count) {
+    if (!count)
+      return computeCommandEncoder(concurrent);
+    return ComputeCommandEncoder{
+        MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(handle, concurrent, attachments, count)
+    };
+  }
+
   void
   presentDrawable(MetalDrawable drawable) {
     MTLCommandBuffer_presentDrawable(handle, drawable);
@@ -1001,6 +1010,23 @@ public:
   Reference<CounterSampleBuffer>
   newCounterSampleBuffer(uint32_t sample_count, bool shared = true) {
     return Reference<CounterSampleBuffer>(MTLCounterSampleBuffer_newTimestampBuffer(handle, sample_count, shared));
+  }
+
+  Reference<CounterSampleBuffer>
+  newCounterSampleBuffer(WMTCounterSet counter_set, uint32_t sample_count, bool shared = true) {
+    return Reference<CounterSampleBuffer>(
+        MTLCounterSampleBuffer_newBufferForSet(handle, counter_set, sample_count, shared)
+    );
+  }
+
+  bool
+  supportsCounterSet(WMTCounterSet counter_set) {
+    return MTLDevice_supportsCounterSet(handle, counter_set);
+  }
+
+  bool
+  supportsCounterSampling(WMTCounterSamplingPoint point) {
+    return MTLDevice_supportsCounterSampling(handle, point);
   }
 
   Reference<IndirectCommandBuffer>

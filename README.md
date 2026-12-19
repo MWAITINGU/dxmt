@@ -53,7 +53,7 @@
 | 命令面 | 渲染通道（含 `ENDING_ACCESS_TYPE_DISCARD` → Metal `dontCare` 存储动作）、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
 | 查询与调试 | 时间戳真实现（边界采样 + `resolveCounters`）、流水线统计解析链、PIX 调试标记端到端 |
 | 同步 | 多围栏等待 `SetEventOnMultipleFenceCompletion`（每围栏一个临时事件 + 桥接线程，支持 ALL/ANY） |
-| 新 API | 进程内共享句柄、内存内 PSO 缓存库 |
+| 新 API | 共享句柄（进程内快路径 + KMT/bootstrap 真跨进程）、PSO 缓存（内存库 + `MTLBinaryArchive` 磁盘归档 + 带环境指纹的库 blob） |
 | 构建 | arm64ec 交叉构建可从 CI 稳定产出 `d3d12.dll` |
 
 ## 仍是桩，明确不支持
@@ -62,7 +62,11 @@ DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader
 `SetPredication`、tiled resources（`CopyTiles` / `GetResourceTiling`）、meta command、
 protected resource session、`OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
 
-跨进程共享句柄、PSO 磁盘缓存同样不支持：Metal 资源与 PSO 二进制无法按 D3D12 的方式序列化。
+共享与 PSO 缓存的边界：纹理的跨进程共享走 D3DKMT + bootstrap + mach port（与 d3d11 同一条链路），
+但只覆盖 2D 纹理；`OpenSharedHandleByName` 仍只在本进程内有效（按名字打开 NT 对象所需的
+`OBJECT_ATTRIBUTES` 查找没有对应的 gdi32 导出）。PSO 磁盘缓存依赖 `MTLBinaryArchive`，只在**同一 GPU +
+同一 OS build** 上命中，换了就退回编译——这正好对应 D3D12 的 `D3D12_ERROR_ADAPTER_NOT_FOUND` /
+`D3D12_ERROR_DRIVER_VERSION_MISMATCH`。
 
 ## 怎么构建
 
@@ -86,6 +90,7 @@ meson compile -C build
 
 | 日期 | 内容 |
 |---|---|
+| 2026-12-19 | 计划 A/B 后端落地：设备级 `MTLBinaryArchive` PSO 缓存（`DXMT_D3D12_PSO_CACHE`，四处 PSO 创建点全部接入，64 条落盘一次）；`ID3D12PipelineLibrary` blob v2（环境指纹 + FNV 校验 + 名字表 + 归档字节，跨 GPU/OS 返回规范错误码）；跨进程共享（`D3DKMTCreateDevice` + 共享分配 + `WMTBootstrapRegister` + `D3DKMTShareObjects`/`OpenResource2` + `Texture::import`），`CreateSharedHandle`/`OpenSharedHandle` 双轨 |
 | 2026-12-19 | 运行时 smoke test 落地（`tests/d3d12/dx12_smoke.cpp`，10 个无窗口用例，PASS/FAIL/SKIP 三态，退出码=失败数）；调研笔记落档 `docs/RESEARCH-NOTES.md`（MoltenVK / vkd3d-proton / DXVK / 自家 d3d11 五路对照） |
 | 2026-12-19 | 计数器采样改为按能力分支（Apple 用 pass 边界 + 强制拆 pass，render 用分阶段索引）；共享句柄与内存内 PSO 库；`BeginRenderPass` 的 DISCARD 落成 Metal `dontCare`；多围栏等待真实现 |
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |

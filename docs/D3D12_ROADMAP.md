@@ -243,7 +243,7 @@ desc = load(heap_base + idx)
 - 同一 pass 内连续两个查询会被折叠成该 pass 的 start/end 两个样本，中间点无法区分。
 - `fragmentsPassed` 目前没有映射到任何 D3D12 字段（D3D12 无对应项）。
 
-### 3.6 共享句柄与 PSO 缓存（D 档，仅进程内）
+### 3.6 共享句柄与 PSO 缓存（已从“仅进程内”升级，见 3.6.2）
 
 D3DMetal 里这两块是真实现，DXMT 侧只能做到"进程内等价"：
 
@@ -264,6 +264,25 @@ Metal 的 PSO 不能序列化成 D3D12 blob，所以库只缓存**活对象**：
 - `StorePipeline(name, pso)` 存引用；`LoadGraphicsPipeline` / `LoadComputePipeline` 命中就返回同一个 PSO，不重新编译——这正是引擎第二次启动跳过编译的用法；
 - `GetSerializedSize` / `Serialize` 只写一个带 magic 的头部；把这个 blob 重新喂给 `CreatePipelineLibrary` 会得到一个空库，未命中的 `Load*` 返回 `E_INVALIDARG`（等于 cache miss，应用回退到从描述创建）。
 - 因此**磁盘缓存不生效**，每次进程启动都要重新编译着色器。要真正做到这一点需要把 Metal 二进制归档序列化，属于独立项目。
+
+### 3.6.2 实现进度（A/B 两条已落地）
+
+**A. PSO 磁盘缓存（`MTLBinaryArchive`）**
+
+- 设备级归档：`DXMT_D3D12_PSO_CACHE=<路径>`（绝对路径直用，相对名落在 `~/Library/Caches`，与 `cache.c` 同一套解析）。启动时先尝试打开已有归档，被 Metal 拒绝（换 GPU / 换 OS build）就新建一个。
+- 四处 PSO 创建点（`d3d12_pipeline_compute.cpp:92`、`d3d12_pipeline_graphics.cpp:619/921/1155`）统一走 `MTL3D12Device::AttachPipelineArchive`：`binaryArchives` 查命中，`binary_archive_for_serialization` 让 Metal 把新编译的 pipeline 追加进归档。
+- 每新增 64 条落盘一次（`FlushPipelineArchive`），设备析构再落一次。
+- `ID3D12PipelineLibrary` blob 升级到 v2：`{magic, version, header_size, environment_hash, name_table_size, archive_size, archive_hash}` + 名字表 + 归档字节。`environment_hash` = GPU 名 + OS 版本三元组；不匹配返回 `D3D12_ERROR_DRIVER_VERSION_MISMATCH`（换 GPU 时本应是 `D3D12_ERROR_ADAPTER_NOT_FOUND`，两者都按 cache miss 处理，调用方回退创建）。
+- 打开 blob 时把归档字节写回 `/tmp` 再 `newBinaryArchive` 恢复，并注册成**只查不写**的 lookup 归档（`AddPipelineArchiveLookup`），因此 `LoadGraphicsPipeline` 未命中而需要从描述重建时，仍然走归档命中。
+- Metal 只能把归档写到文件，没有内存序列化 API，所以 blob 的生成/恢复各过一次 `/tmp`（wine 的 `Z:` 映射）。
+
+**B. 跨进程共享**
+
+- 设备在构造时用 `adapter->GetLocalD3DKMT()` + `D3DKMTCreateDevice` 拿 `local_kmt_`；拿不到就只保留进程内路径。
+- `D3D12_HEAP_FLAG_SHARED` 的纹理走 `Texture::allocate(Shared)` → `allocation->machPort` → `WMTBootstrapRegister` → `D3DKMT_CREATEALLOCATION(CreateShared|CreateResource, ExistingSysMem)`，`D3D12SharedResourceData{mach_port_name, dimension, desc, mutex_handle, api_marker}` 放进 private runtime data。`api_marker` 是 d3d11 结构里没有的字段，用来把两种记录区分开。
+- `CreateSharedHandle`：资源有 `shared_global_` 时走 `D3DKMTShareObjects`（带 `\Sessions\<id>\BaseNamedObjects\` 前缀 + `OBJ_CASE_INSENSITIVE`），否则回退进程内合成 handle。
+- `OpenSharedHandle`：先按合成 handle magic 查表；不是就按 KMT 全局句柄走 `D3DKMTQueryResourceInfo` → 校验 marker/size → `D3DKMTOpenResource2` → `WMTBootstrapLookUp` → `CreateSharedTexture`（`Texture::import(mach_port)`）。
+- 仍缺：`OpenSharedHandleByName` 跨进程（按名字开 NT 对象没有对应的 gdi32 导出）、buffer 共享（走进程内表）、3D/1D 纹理导入（当前只接受 2D）。
 
 ### 3.6.1 render pass 的存储动作与多围栏等待
 

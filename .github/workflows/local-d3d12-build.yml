@@ -4,13 +4,9 @@ name: local d3d12 build
 # The upstream CI workflow only runs on main/tags/PRs, so this branch needs its
 # own job to get a real cross build of the experimental d3d12 target.
 
+# Manual only: cross builds take ~20 min of runner time, so they are run on
+# request (gh workflow run ...) instead of on every push.
 on:
-  push:
-    branches:
-      - 'local/**'
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
   workflow_dispatch:
 
 env:

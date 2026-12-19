@@ -18,6 +18,7 @@
 
 #pragma once
 #include "d3d12.h"
+#include <string>
 #include "d3d12_command_encoder.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "dxgi1_2.h"
@@ -75,10 +76,39 @@ public:
   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
 };
 
+/**
+ * Metadata that travels with a shared resource through the KMT private data.
+ * `api_marker` tells a D3D12 record apart from the D3D11 one, whose layout is
+ * different (and whose open path compares the size exactly).
+ */
+constexpr uint32_t kD3D12SharedApiMarker = 0x44313200; /* "D12\0" */
+
+/**
+ * Generate a bootstrap-server name for a shared resource's mach port. Same shape
+ * as the d3d11 helper so both APIs register under distinct, equally unique names.
+ */
+void MakeUniqueSharedName(char (&out)[54]);
+
+struct D3D12SharedResourceData {
+  char mach_port_name[54];
+  D3D12_RESOURCE_DIMENSION dimension;
+  D3D12_RESOURCE_DESC desc;
+  D3DKMT_HANDLE mutex_handle;
+  uint32_t api_marker;
+};
+
 class MTLD3D12Resource : public ID3D12Resource {
 public:
   Rc<Texture> texture;
   Rc<Buffer> buffer;
+
+  /**
+   * Set only for resources created with `D3D12_HEAP_FLAG_SHARED`. `shared_global_`
+   * is the D3DKMT handle that `D3DKMTShareObjects` turns into an NT handle, and
+   * `shared_resource_` is the KMT resource the allocation lives in.
+   */
+  D3DKMT_HANDLE shared_global_ = 0;
+  D3DKMT_HANDLE shared_resource_ = 0;
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
@@ -235,6 +265,50 @@ public:
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
 
+  /**
+   * Device-wide `MTLBinaryArchive` that backs the PSO disk cache.
+   *
+   * Metal can persist compiled pipeline state into an archive and skip the
+   * pipeline compilation on the next run, but only on the same GPU and the same
+   * OS build; anything else makes the archive open fail, which is exactly the
+   * two error conditions D3D12 has a dedicated code for (adapter not found,
+   * driver version mismatch). Null when `DXMT_D3D12_PSO_CACHE` is unset.
+   */
+  /**
+   * The KMT device handle this device was created on, zero when the adapter has
+   * none (the shared-resource paths all need it).
+   */
+  virtual D3DKMT_HANDLE GetLocalD3DKMT() = 0;
+
+  virtual WMT::Reference<WMT::BinaryArchive> GetPipelineArchive() = 0;
+
+  /// Path the archive is kept at, empty when the cache is disabled.
+  virtual std::string GetPipelineArchivePath() = 0;
+
+  /**
+   * Point a pipeline descriptor at the device archive: lookups go through it,
+   * and pipelines that had to be compiled are appended to it.
+   */
+  virtual void AttachPipelineArchive(WMTRenderPipelineInfo &info) = 0;
+  virtual void AttachPipelineArchive(WMTMeshRenderPipelineInfo &info) = 0;
+  virtual void AttachPipelineArchive(WMTTileRenderPipelineInfo &info) = 0;
+  virtual void AttachPipelineArchive(WMTComputePipelineInfo &info) = 0;
+
+  /**
+   * Register an archive that is only used for lookups, never for appending.
+   * A pipeline library restored from a blob carries an archive of its own, and
+   * that archive has to be consulted when the library rebuilds a pipeline from
+   * its description.
+   */
+  virtual void AddPipelineArchiveLookup(WMT::Reference<WMT::BinaryArchive> archive) = 0;
+
+  /// Account for one pipeline created with the archive attached; persists the
+  /// archive once the pending counter crosses its threshold.
+  virtual void NotePipelineArchiveEntry() = 0;
+
+  /// Persist the archive now (finalizer, and after `Serialize`).
+  virtual void FlushPipelineArchive() = 0;
+
   EventListener event_listener;
 
   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
@@ -273,6 +347,17 @@ HRESULT
 CreatePlacedTexture(
     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
     D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+);
+
+/**
+ * Wrap a shared texture that another process exported: `port` is the mach port
+ * looked up in the bootstrap server and `shared_resource` the KMT resource that
+ * was opened for it.
+ */
+HRESULT
+CreateSharedTexture(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource,
+    REFIID riid, void **ppResource
 );
 
 HRESULT CreateCommittedBuffer(

@@ -89,11 +89,13 @@ public:
       info.compute_function = cs_func;
       info.support_indirect_command_buffers = true;
 
+      device_->AttachPipelineArchive(info);
       pso = metal.newComputePipelineState(info, err);
       if (!pso) {
         ERR("Failed to create compute PSO: ", err.description().getUTF8String());
         return E_FAIL;
       }
+      device_->NotePipelineArchiveEntry();
     }
 
     return S_OK;

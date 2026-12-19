@@ -1,5 +1,7 @@
 #include <stdatomic.h>
 #include <string.h>
+#include <limits.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
@@ -17,6 +19,33 @@
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_UNSUCCESSFUL 0xC0000001
+
+/**
+ * Resolve a path handed over by the Windows side. Absolute paths are taken as
+ * they are; anything else lands in the per-user Darwin cache directory, the same
+ * convention `cache.c` uses for the shader cache. `path_is_file` additionally
+ * makes sure the parent directory exists, which `MTLBinaryArchive` requires
+ * before it can write an archive.
+ */
+static inline NSString *
+wmt_resolve_cache_path(NSString *path, bool path_is_file) {
+  if (!path)
+    return nil;
+  if (![path hasPrefix:@"/"]) {
+    char buf[PATH_MAX];
+    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+    if (!len)
+      return nil;
+    path = [[NSString stringWithUTF8String:buf] stringByAppendingPathComponent:path];
+  }
+  if (path_is_file) {
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+  }
+  return path;
+}
 
 void
 execute_on_main(dispatch_block_t block) {
@@ -2810,9 +2839,13 @@ _MTLDevice_newBinaryArchive(void *obj) {
   NSURL *url = NULL;
   MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
   if (params->url.ptr != NULL) {
-    path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    url = [[NSURL alloc] initFileURLWithPath:path_str];
-    desc.url = url;
+    path_str = wmt_resolve_cache_path(
+        [[[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding] autorelease], true
+    );
+    if (path_str) {
+      url = [[NSURL alloc] initFileURLWithPath:path_str];
+      desc.url = url;
+    }
   }
   NSError *err = NULL;
   params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
@@ -2828,10 +2861,13 @@ _MTLDevice_newBinaryArchive(void *obj) {
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
-  NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-  NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
+  NSString *path_str = wmt_resolve_cache_path(
+      [[[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding] autorelease], true
+  );
+  NSURL *url = path_str ? [[NSURL alloc] initFileURLWithPath:path_str] : nil;
   NSError *err = NULL;
-  [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
+  if (url)
+    [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
   params->ret_error = (obj_handle_t)[err retain];
   [url release];
   [path_str release];

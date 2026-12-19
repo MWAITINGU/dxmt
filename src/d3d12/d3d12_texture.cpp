@@ -219,6 +219,12 @@ public:
 
     texture = new Texture(texture_info, device_->GetMTLDevice());
     Flags<TextureAllocationFlag> flags = {};
+    if (HeapFlags & D3D12_HEAP_FLAG_SHARED) {
+      /* Shared textures live in a buffer that another process can map, and the
+       * KMT allocation carries the mach port name that lets it find it. */
+      flags.set(TextureAllocationFlag::Shared);
+      return InitializeSharedAllocation(flags);
+    }
     if (pHeap) {
       texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
     } else {
@@ -229,6 +235,99 @@ public:
     return S_OK;
   };
 
+  /**
+   * \brief Import a texture another process exported.
+   *
+   * `port` came out of the bootstrap server, `shared_resource` is the KMT
+   * resource that was opened for the same handle. The Metal texture is adopted
+   * as-is: it already lives on the GPU, there is nothing to upload.
+   */
+  HRESULT
+  InitializeFromShared(const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource) {
+    desc_ = *pDesc;
+    WMTTextureInfo texture_info;
+    HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
+    if (FAILED(hr))
+      return hr;
+    if (!desc_.MipLevels)
+      desc_.MipLevels = texture_info.mipmap_level_count;
+
+    texture = new Texture(texture_info, device_->GetMTLDevice());
+    auto allocation = texture->import(port);
+    if (!allocation) {
+      ERR("Texture: failed to import the shared texture from mach port");
+      return E_FAIL;
+    }
+    texture->rename(std::move(allocation));
+    shared_resource_ = shared_resource;
+    device_->RegisterResidency(texture->current()->texture());
+    return S_OK;
+  }
+
+private:
+  /**
+   * \brief Create path for `D3D12_HEAP_FLAG_SHARED`.
+   *
+   * Mirrors the d3d11 path step for step: a shared allocation, its mach port
+   * registered in the bootstrap server, and a standard KMT allocation whose
+   * private data carries the description the other side needs to rebuild the
+   * texture.
+   */
+  HRESULT
+  InitializeSharedAllocation(Flags<TextureAllocationFlag> flags) {
+    const auto kmt = device_->GetLocalD3DKMT();
+    if (!kmt) {
+      ERR("Texture: the adapter has no D3DKMT device, cannot create a shared texture");
+      return E_INVALIDARG;
+    }
+
+    texture->rename(texture->allocate(flags));
+    auto allocation = texture->current();
+    const mach_port_t mach_port = allocation->machPort;
+    if (!mach_port) {
+      ERR("Texture: the shared allocation has no mach port");
+      return E_FAIL;
+    }
+
+    D3D12SharedResourceData runtime = {};
+    MakeUniqueSharedName(runtime.mach_port_name);
+    if (!WMTBootstrapRegister(runtime.mach_port_name, mach_port)) {
+      ERR("Texture: failed to register the mach port in the bootstrap server");
+      return E_FAIL;
+    }
+    runtime.dimension = desc_.Dimension;
+    runtime.desc = desc_;
+    runtime.api_marker = kD3D12SharedApiMarker;
+
+    D3DKMT_CREATEALLOCATION create = {};
+    create.hDevice = kmt;
+    create.pPrivateRuntimeData = &runtime;
+    create.PrivateRuntimeDataSize = sizeof(runtime);
+    create.Flags.StandardAllocation = 1;
+    create.NumAllocations = 1;
+    D3DDDI_ALLOCATIONINFO2 allocation_info = {};
+    create.pAllocationInfo2 = &allocation_info;
+    D3DKMT_CREATESTANDARDALLOCATION standard = {};
+    create.pStandardAllocation = &standard;
+    standard.Type = D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP;
+    create.Flags.ExistingSysMem = 1;
+    D3DDDI_ALLOCATIONINFO system_mem = {};
+    allocation_info.pSystemMem = &system_mem;
+    create.Flags.CreateResource = 1;
+    create.Flags.CreateShared = 1;
+
+    if (D3DKMTCreateAllocation2(&create)) {
+      ERR("Texture: D3DKMTCreateAllocation2 failed for a shared texture");
+      return E_FAIL;
+    }
+
+    shared_resource_ = create.hResource;
+    shared_global_ = create.hGlobalShare;
+    device_->RegisterResidency(allocation->texture());
+    return S_OK;
+  }
+
+public:
   ~MTLD3D12Texture() {
     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
       device_->UnregisterResidency(texture->current()->texture());
@@ -867,6 +966,20 @@ CreateCommittedTexture(
 ) {
   auto texture = Com(new MTLD3D12Texture(pDevice));
   HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0);
+  if (FAILED(hr))
+    return hr;
+  if (!ppResource)
+    return S_FALSE;
+  return texture->QueryInterface(riid, ppResource);
+}
+
+HRESULT
+CreateSharedTexture(
+    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, mach_port_t port, D3DKMT_HANDLE shared_resource,
+    REFIID riid, void **ppResource
+) {
+  auto texture = Com(new MTLD3D12Texture(pDevice));
+  HRESULT hr = texture->InitializeFromShared(pDesc, port, shared_resource);
   if (FAILED(hr))
     return hr;
   if (!ppResource)

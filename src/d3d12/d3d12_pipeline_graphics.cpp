@@ -616,12 +616,14 @@ public:
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
 
+      device_->AttachPipelineArchive(info);
       pso = metal.newRenderPipelineState(info, err);
 
       if (!pso) {
         ERR("Failed to create PSO: ", err.description().getUTF8String());
         return E_FAIL;
       }
+      device_->NotePipelineArchiveEntry();
     }
 
     // DSSO
@@ -916,12 +918,14 @@ public:
       info.mesh_function = gs_func.handle;
       info.fragment_function = ps_func.handle;
 
+      device_->AttachPipelineArchive(info);
       auto pso = metal.newRenderPipelineState(info, err);
 
       if (!pso) {
         ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
         return {};
       }
+      device_->NotePipelineArchiveEntry();
       return pso;
     };
 
@@ -1148,12 +1152,14 @@ public:
     info.mesh_function = ds_func.handle;
     info.fragment_function = ps_func.handle;
 
+    device_->AttachPipelineArchive(info);
     pso = metal.newRenderPipelineState(info, err);
 
     if (!pso) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
       return E_FAIL;
     }
+    device_->NotePipelineArchiveEntry();
 
     InitializeDSSO(pDesc);
 

@@ -17,6 +17,10 @@
  */
 
 #include "d3d12_device.hpp"
+#include <cstdlib>
+#include <cstdio>
+#include <random>
+#include <vector>
 #include "d3d12_device_child.hpp"
 #include "Metal.hpp"
 #include "com/com_pointer.hpp"
@@ -68,6 +72,23 @@ SharedHandleTableInstance() {
 }
 
 } // namespace
+
+/**
+ * Name a shared resource's mach port. Same shape the d3d11 side uses, so both
+ * APIs register their ports in the same bootstrap server under distinct names.
+ */
+void
+MakeUniqueSharedName(char (&out)[54]) {
+  std::random_device rd;
+  std::mt19937_64 gen(rd());
+  std::uniform_int_distribution<uint64_t> dis;
+
+  uint64_t r1 = dis(gen);
+  uint64_t r2 = dis(gen);
+
+  std::snprintf(out, 54, "DXMT_shared_resource_%016llx%016llx", static_cast<unsigned long long>(r1),
+                static_cast<unsigned long long>(r2));
+}
 
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
 
@@ -233,15 +254,54 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
 
   bool supports_per_command_counter_sampling_ = false;
 
+  D3DKMT_HANDLE local_kmt_ = 0;
+
+  /**
+   * PSO disk cache. `MTLBinaryArchive` is the only Metal facility that stores
+   * compiled pipeline state, and it is keyed to the GPU and the OS build, so an
+   * archive from another machine is rejected at open time and we fall back to a
+   * fresh one. Disabled unless `DXMT_D3D12_PSO_CACHE` names a path.
+   */
+  static constexpr uint32_t kPipelineArchiveFlushThreshold = 64;
+  static constexpr uint8_t kPipelineArchiveLookupCapacity = 4;
+  WMT::Reference<WMT::BinaryArchive> pipeline_archive_;
+  std::vector<WMT::Reference<WMT::BinaryArchive>> pipeline_archive_extra_;
+  obj_handle_t pipeline_archive_lookup_[kPipelineArchiveLookupCapacity] = {
+      NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE};
+  uint8_t pipeline_archive_lookup_count_ = 0;
+  std::string pipeline_archive_path_;
+  uint64_t pipeline_archive_total_ = 0;
+  uint32_t pipeline_archive_pending_ = 0;
+  bool pipeline_archive_dirty_ = false;
+  bool pipeline_archive_broken_ = false;
+
   D3D_FEATURE_LEVEL min_feature_level_;
 
 public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
       adapter_(adapter),
       command_library(adapter_->GetMTLDevice()),
-      min_feature_level_(min_feature_level) {}
+      min_feature_level_(min_feature_level) {
+    /* A KMT device handle is what turns a Metal texture into something another
+     * process can open; without it only the in-process handle table works. */
+    if (adapter_->GetLocalD3DKMT()) {
+      D3DKMT_CREATEDEVICE create = {};
+      create.hAdapter = adapter_->GetLocalD3DKMT();
+      if (D3DKMTCreateDevice(&create))
+        WARN("D3D12 device: D3DKMTCreateDevice failed, cross-process sharing stays unavailable");
+      else
+        local_kmt_ = create.hDevice;
+    }
+  }
 
-  ~MTLD3D12DeviceImpl() {}
+  ~MTLD3D12DeviceImpl() {
+    FlushPipelineArchive();
+    if (local_kmt_) {
+      D3DKMT_DESTROYDEVICE destroy = {};
+      destroy.hDevice = local_kmt_;
+      D3DKMTDestroyDevice(&destroy);
+    }
+  }
 
   HRESULT
   Initialize() {
@@ -252,6 +312,8 @@ public:
       return E_FAIL;
     }
     format_inspector_.Inspect(GetMTLDevice());
+
+    InitPipelineArchive();
     
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
@@ -1367,6 +1429,38 @@ public:
     if (!object)
       return E_INVALIDARG;
 
+    /* A resource created with D3D12_HEAP_FLAG_SHARED has a real KMT allocation
+     * behind it, so it can be handed out as a genuine NT handle that another
+     * process opens through OpenSharedHandle. Anything else stays in the
+     * in-process table below. */
+    if (auto *resource = dynamic_cast<MTLD3D12Resource *>(object); resource && resource->shared_global_) {
+      OBJECT_ATTRIBUTES object_attributes = {};
+      object_attributes.Length = sizeof(object_attributes);
+      object_attributes.SecurityDescriptor = const_cast<SECURITY_ATTRIBUTES *>(attributes);
+
+      WCHAR buffer[MAX_PATH];
+      UNICODE_STRING name_str = {};
+      if (name) {
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        const int prefix = swprintf(buffer, MAX_PATH, L"\\Sessions\\%u\\BaseNamedObjects\\", session);
+        const DWORD name_len = wcslen(name);
+        memcpy(buffer + prefix, name, (name_len + 1) * sizeof(WCHAR));
+        name_str.Length = (prefix + name_len) * sizeof(WCHAR);
+        name_str.MaximumLength = name_str.Length + sizeof(WCHAR);
+        name_str.Buffer = buffer;
+        object_attributes.ObjectName = &name_str;
+        object_attributes.Attributes = OBJ_CASE_INSENSITIVE;
+      }
+
+      D3DKMT_HANDLE kmt_object = resource->shared_global_;
+      if (D3DKMTShareObjects(1, &kmt_object, &object_attributes, access, handle)) {
+        ERR("CreateSharedHandle: D3DKMTShareObjects failed");
+        return E_FAIL;
+      }
+      return S_OK;
+    }
+
     auto entry = Com<ID3D12DeviceChild>::queryFrom(object);
     if (!entry)
       return E_INVALIDARG;
@@ -1388,19 +1482,63 @@ public:
     *object = nullptr;
 
     uint64_t token;
-    if (!TokenFromSharedHandle(handle, token))
+    if (TokenFromSharedHandle(handle, token)) {
+      auto &table = SharedHandleTableInstance();
+      std::lock_guard<std::mutex> lock(table.mutex);
+      auto it = table.objects.find(token);
+      if (it == table.objects.end())
+        return E_INVALIDARG;
+      return it->second->QueryInterface(riid, object);
+    }
+
+    if (!local_kmt_ || !handle)
       return E_INVALIDARG;
 
-    auto &table = SharedHandleTableInstance();
-    std::lock_guard<std::mutex> lock(table.mutex);
-    auto it = table.objects.find(token);
-    if (it == table.objects.end())
+    D3D12SharedResourceData runtime = {};
+    D3DKMT_QUERYRESOURCEINFO query = {};
+    query.hDevice = local_kmt_;
+    query.hGlobalShare = reinterpret_cast<uintptr_t>(handle);
+    query.pPrivateRuntimeData = &runtime;
+    query.PrivateRuntimeDataSize = sizeof(runtime);
+    if (D3DKMTQueryResourceInfo(&query))
       return E_INVALIDARG;
-    return it->second->QueryInterface(riid, object);
+    if (query.PrivateRuntimeDataSize != sizeof(runtime) || runtime.api_marker != kD3D12SharedApiMarker) {
+      WARN("OpenSharedHandle: handle does not describe a D3D12 shared resource");
+      return E_INVALIDARG;
+    }
+    if (runtime.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+      WARN("OpenSharedHandle: only 2D shared textures can be imported");
+      return E_INVALIDARG;
+    }
+
+    D3DDDI_OPENALLOCATIONINFO2 allocation = {};
+    D3DKMT_OPENRESOURCE open = {};
+    open.hDevice = local_kmt_;
+    open.hGlobalShare = reinterpret_cast<uintptr_t>(handle);
+    open.NumAllocations = 1;
+    open.pOpenAllocationInfo2 = &allocation;
+    open.pPrivateRuntimeData = &runtime;
+    open.PrivateRuntimeDataSize = query.PrivateRuntimeDataSize;
+    if (D3DKMTOpenResource2(&open)) {
+      WARN("OpenSharedHandle: D3DKMTOpenResource2 failed");
+      return E_INVALIDARG;
+    }
+
+    mach_port_t port = 0;
+    if (!WMTBootstrapLookUp(runtime.mach_port_name, &port)) {
+      WARN("OpenSharedHandle: bootstrap lookup failed for ", runtime.mach_port_name);
+      return E_INVALIDARG;
+    }
+
+    return CreateSharedTexture(this, &runtime.desc, port, open.hResource, riid, object);
   };
 
   HRESULT STDMETHODCALLTYPE
   OpenSharedHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
+    /* Only names that CreateSharedHandle registered inside this process are
+     * reachable: opening an NT object by name needs an OBJECT_ATTRIBUTES lookup
+     * the mingw gdi32 import does not expose, so a cross-process by-name open
+     * still cannot be served. */
     if (!handle)
       return E_POINTER;
     *handle = nullptr;
@@ -2160,6 +2298,143 @@ public:
       return FormatCapability(0);
     return format_inspector_.textureCapabilities.at(Format);
   };
+
+  D3DKMT_HANDLE
+  GetLocalD3DKMT() override {
+    return local_kmt_;
+  }
+
+  WMT::Reference<WMT::BinaryArchive>
+  GetPipelineArchive() override {
+    return pipeline_archive_;
+  }
+
+  std::string
+  GetPipelineArchivePath() override {
+    return pipeline_archive_path_;
+  }
+
+  /// Shared body of the four AttachPipelineArchive overloads: every pipeline
+  /// descriptor family carries the same two archive fields.
+  template <typename InfoT>
+  void
+  AttachArchive(InfoT &info) {
+    if (!pipeline_archive_lookup_count_)
+      return;
+    info.binary_archives_for_lookup.set(pipeline_archive_lookup_);
+    info.num_binary_archives_for_lookup = pipeline_archive_lookup_count_;
+    if (pipeline_archive_)
+      info.binary_archive_for_serialization = pipeline_archive_.handle;
+  }
+
+  void
+  AttachPipelineArchive(WMTRenderPipelineInfo &info) override {
+    AttachArchive(info);
+  }
+
+  void
+  AttachPipelineArchive(WMTMeshRenderPipelineInfo &info) override {
+    AttachArchive(info);
+  }
+
+  void
+  AttachPipelineArchive(WMTTileRenderPipelineInfo &info) override {
+    AttachArchive(info);
+  }
+
+  void
+  AttachPipelineArchive(WMTComputePipelineInfo &info) override {
+    AttachArchive(info);
+  }
+
+  void
+  AddPipelineArchiveLookup(WMT::Reference<WMT::BinaryArchive> archive) override {
+    if (!archive)
+      return;
+    for (auto &existing : pipeline_archive_extra_) {
+      if (existing.handle == archive.handle)
+        return;
+    }
+    if (pipeline_archive_extra_.size() + 1 >= kPipelineArchiveLookupCapacity) {
+      WARN("D3D12 PSO archive: lookup list is full, ignoring an additional archive");
+      return;
+    }
+    pipeline_archive_extra_.push_back(std::move(archive));
+    BuildPipelineArchiveLookup();
+  }
+
+  /// Rebuild the flat handle array Metal expects from the device archive and
+  /// the extra lookup-only archives.
+  void
+  BuildPipelineArchiveLookup() {
+    uint8_t count = 0;
+    if (pipeline_archive_)
+      pipeline_archive_lookup_[count++] = pipeline_archive_.handle;
+    for (auto &extra : pipeline_archive_extra_) {
+      if (count >= kPipelineArchiveLookupCapacity)
+        break;
+      pipeline_archive_lookup_[count++] = extra.handle;
+    }
+    pipeline_archive_lookup_count_ = count;
+  }
+
+  void
+  NotePipelineArchiveEntry() override {
+    if (!pipeline_archive_ || pipeline_archive_path_.empty() || pipeline_archive_broken_)
+      return;
+    pipeline_archive_dirty_ = true;
+    pipeline_archive_total_++;
+    if (++pipeline_archive_pending_ < kPipelineArchiveFlushThreshold)
+      return;
+    pipeline_archive_pending_ = 0;
+    FlushPipelineArchive();
+  }
+
+  void
+  FlushPipelineArchive() override {
+    if (!pipeline_archive_ || pipeline_archive_path_.empty() || pipeline_archive_broken_ || !pipeline_archive_dirty_)
+      return;
+    WMT::Reference<WMT::Error> err;
+    pipeline_archive_.serialize(pipeline_archive_path_.c_str(), err);
+    if (err) {
+      WARN("D3D12 PSO archive: writing ", pipeline_archive_path_, " failed: ", err.description().getUTF8String(),
+           "; the cache is disabled for this session");
+      pipeline_archive_broken_ = true;
+      return;
+    }
+    pipeline_archive_dirty_ = false;
+    DEBUG("D3D12 PSO archive: wrote ", pipeline_archive_total_, " pipelines to ", pipeline_archive_path_);
+  }
+
+  void
+  InitPipelineArchive() {
+    const char *path = getenv("DXMT_D3D12_PSO_CACHE");
+    if (!path || !*path) {
+      DEBUG("D3D12 PSO archive: disabled (set DXMT_D3D12_PSO_CACHE to enable)");
+      return;
+    }
+
+    WMT::Reference<WMT::Error> err;
+    pipeline_archive_ = GetMTLDevice().newBinaryArchive(path, err);
+    if (pipeline_archive_) {
+      DEBUG("D3D12 PSO archive: opened existing archive ", path);
+    } else {
+      if (err)
+        WARN("D3D12 PSO archive: ", path, " was rejected (", err.description().getUTF8String(),
+             "), which is what a GPU or OS change looks like; starting a fresh archive");
+      WMT::Reference<WMT::Error> create_err;
+      pipeline_archive_ = GetMTLDevice().newBinaryArchive(nullptr, create_err);
+      if (!pipeline_archive_) {
+        ERR("D3D12 PSO archive: cannot create an archive: ",
+            create_err ? create_err.description().getUTF8String() : "unknown error");
+        return;
+      }
+      DEBUG("D3D12 PSO archive: created a new archive for ", path);
+    }
+
+    pipeline_archive_path_ = path;
+    BuildPipelineArchiveLookup();
+  }
 };
 
 HRESULT

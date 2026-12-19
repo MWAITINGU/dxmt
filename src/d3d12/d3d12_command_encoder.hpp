@@ -84,20 +84,6 @@ struct EncoderData {
       entry->start_of_encoder_sample_index = index;
   }
 };
-  uint8_t sample_buffer_count = 0;
-
-  void
-  NoteCounterSampleBuffer(uint64_t sample_buffer) {
-    if (!sample_buffer)
-      return;
-    for (unsigned i = 0; i < sample_buffer_count; i++) {
-      if (sample_buffers[i] == sample_buffer)
-        return;
-    }
-    if (sample_buffer_count < sample_buffers.size())
-      sample_buffers[sample_buffer_count++] = sample_buffer;
-  }
-};
 
 struct ClearEncoderData : EncoderData {
   union {

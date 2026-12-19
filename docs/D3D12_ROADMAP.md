@@ -216,9 +216,10 @@ desc = load(heap_base + idx)
 也就是说：
 
 1. **采样缓冲必须挂到 pass descriptor 上**，否则 `sampleCountersInBuffer`/`resolveCounters` 不产生样本。之前只发了采样命令、没挂附件，等于空跑。现在 `EncoderData` 记录每个 pass 用到哪些采样缓冲（最多 4 个），队列在创建 render/compute/blit 编码器时把它们挂上去。
-2. **Apple GPU 只能在编码器边界采样**。`SupportsPerCommandCounterSampling()` 在初始化时用 `supportsCounterSampling:` 判定；为 false 时：
-   - `BeginQuery(TIMESTAMP)` 之外的时间戳请求变成"本 pass 的 `endOfEncoderSampleIndex`"，随后 `ClosePassForCounterSample()` 立刻结束当前 pass，让样本落在查询点附近；
-   - 没有 pass 在录制时的请求延后为下一个 pass 的 `startOfEncoderSampleIndex`；
+2. **Apple GPU 只能在编码器边界采样**，而且 render pass 的边界索引是按阶段的（`startOfVertexSampleIndex` / `endOfFragmentSampleIndex`），不是"整个编码器一个值"；compute/blit pass 才有 `startOfEncoderSampleIndex` / `endOfEncoderSampleIndex`。`SupportsPerCommandCounterSampling()` 在初始化时用 `supportsCounterSampling:` 判定；为 false 时：
+   - 时间戳请求变成"本 pass 的结束采样索引"（render 用 fragment 阶段末尾，compute/blit 用编码器末尾），随后 `ClosePassForCounterSample()` 立刻结束当前 pass，让样本落在查询点附近；
+   - 没有 pass 在录制时的请求延后为下一个 pass 的开始采样索引（render 用 vertex 阶段开头）；
+   - 每结束一个 pass 就要付一次 encoder 创建 + 状态重发（`PreDraw`/`PreDispatch` 会把 PSO、根参数、视口等重新下发），所以高频时间戳会明显变慢；
    - 为 true 的机型（Intel/AMD Mac）仍走原来的 per-draw/per-dispatch 采样命令，样本落在精确调用点。
 3. **`resolveCounters` 的落点必须 256 字节对齐**，而 D3D12 只要求 8 字节。所以解析先写进 `gpu_heap_buffer_` 的 256 对齐暂存区，再用 blit 拷到调用方给的非对齐偏移。
 4. **PIPELINE_STATISTICS 在 Apple Silicon 上必然为 0**：没有 `statistic` 计数器集。代码里仍然保留了完整路径（blit `resolveCounters` 取原始样本 → 内置 kernel `cs_pipeline_statistics_resolve` 做差分并写成 `D3D12_QUERY_DATA_PIPELINE_STATISTICS` 布局 → blit 拷到目标），在暴露 `statistic` 集的 Intel/AMD Mac 上生效。

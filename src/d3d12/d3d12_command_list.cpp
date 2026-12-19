@@ -548,6 +548,11 @@ public:
       }
       return;
     }
+    if (type == EncoderType::Blit) {
+      /* A blit pass has no per-command sampling on any Mac, only encoder boundaries. */
+      current->NoteCounterSampleBoundary(sample_buffer, index, at_pass_end);
+      return;
+    }
     if (allow_defer)
       pending_counter_samples_.emplace_back(sample_buffer, index);
   }
@@ -561,7 +566,14 @@ public:
    */
   void
   ClosePassForCounterSample() {
-    if (!device_->SupportsPerCommandCounterSampling() && list_current_encoder_type_ == EncoderType::Render)
+    if (device_->SupportsPerCommandCounterSampling())
+      return;
+    /**
+    Ending the pass is what gives the sample a meaning: the value is taken as the
+    encoder finishes. Every pass type restores its state when the next command opens a
+    new one, so splitting here is safe.
+    */
+    if (list_current_encoder_type_ != EncoderType::Null)
       EndCommandListPass();
   }
 
@@ -570,7 +582,8 @@ public:
     if (pending_counter_samples_.empty())
       return;
     auto current = allocator_->encoder_current;
-    if (!current || (current->type != EncoderType::Render && current->type != EncoderType::Compute))
+    if (!current || (current->type != EncoderType::Render && current->type != EncoderType::Compute &&
+                     current->type != EncoderType::Blit))
       return;
     auto pending = std::move(pending_counter_samples_);
     pending_counter_samples_.clear();

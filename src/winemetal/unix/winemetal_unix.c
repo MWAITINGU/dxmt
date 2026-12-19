@@ -420,11 +420,12 @@ _MTLCommandBuffer_computeCommandEncoderWithSampleBuffers(void *obj) {
   struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
 
   MTLComputePassDescriptor *descriptor = [[MTLComputePassDescriptor alloc] init];
+  descriptor.dispatchType = params->concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
   for (uint64_t i = 0; i < params->num_attachments && i < 4; i++) {
     MTLComputePassSampleBufferAttachmentDescriptor *attachment = descriptor.sampleBufferAttachments[i];
     attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)attachments[i].sample_buffer;
-    attachment.startOfEncoderSampleIndex = MTLCounterDontSample;
-    attachment.endOfEncoderSampleIndex = MTLCounterDontSample;
+    attachment.startOfEncoderSampleIndex = attachments[i].start_of_encoder_sample_index;
+    attachment.endOfEncoderSampleIndex = attachments[i].end_of_encoder_sample_index;
   }
 
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->cmdbuf computeCommandEncoderWithDescriptor:descriptor];
@@ -480,17 +481,22 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   descriptor.renderTargetWidth = info->render_target_width;
   descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
 
-  /* Counter sample buffers only produce samples when attached to the pass, and
-     DXMT samples at draw/dispatch boundaries, so no pass-boundary indices. */
+  /* Counter sample buffers only produce samples when attached to the pass, and a
+     render pass samples per stage rather than per encoder: index 0 is the start of
+     the vertex stage, index 1 the end of the fragment stage. The command list asks
+     for WMTCounterDontSample where the device can sample per command. */
   if (info->sample_buffer_attachment_count) {
     unsigned count = info->sample_buffer_attachment_count;
     if (count > 4)
       count = 4;
     for (unsigned i = 0; i < count; i++) {
+      struct WMTSampleBufferAttachmentInfo *src = &info->sample_buffer_attachments[i];
       MTLRenderPassSampleBufferAttachmentDescriptor *attachment = descriptor.sampleBufferAttachments[i];
-      attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)info->sample_buffer_attachments[i].sample_buffer;
-      attachment.startOfEncoderSampleIndex = MTLCounterDontSample;
-      attachment.endOfEncoderSampleIndex = MTLCounterDontSample;
+      attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)src->sample_buffer;
+      attachment.startOfVertexSampleIndex = src->start_of_encoder_sample_index;
+      attachment.endOfVertexSampleIndex = MTLCounterDontSample;
+      attachment.startOfFragmentSampleIndex = MTLCounterDontSample;
+      attachment.endOfFragmentSampleIndex = src->end_of_encoder_sample_index;
     }
   }
 
@@ -3048,7 +3054,7 @@ _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
 
   MTLBlitPassDescriptor *blit_desc = [[MTLBlitPassDescriptor alloc] init];
-  for (uint64_t i = 0; i < params->num_attachments; i++) {
+  for (uint64_t i = 0; i < params->num_attachments && i < 4; i++) {
     MTLBlitPassSampleBufferAttachmentDescriptor *desc = blit_desc.sampleBufferAttachments[i];
     desc.sampleBuffer = (id<MTLCounterSampleBuffer>)attachments[i].sample_buffer;
     desc.startOfEncoderSampleIndex = attachments[i].start_of_encoder_sample_index;

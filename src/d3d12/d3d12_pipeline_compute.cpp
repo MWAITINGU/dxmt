@@ -22,6 +22,7 @@
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
 #include "log/log.hpp"
+#include "DXBCParser/DXBCUtils.h"
 
 namespace dxmt {
 
@@ -42,11 +43,22 @@ public:
 
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+    /* Mirrors the graphics path: a null `pRootSignature` is only usable when the
+     * shader embeds [RootSignature(...)] as an RTS0 chunk. Otherwise compile with
+     * no root signature rather than feeding airconv a blob it cannot parse. */
+    bool use_rootsig = true;
     if (pDesc->pRootSignature) {
       rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
     } else {
-      rootsig.bytecode = pDesc->CS.pShaderBytecode;
-      rootsig.bytecode_length = pDesc->CS.BytecodeLength;
+      const void *raw = nullptr;
+      UINT raw_size = 0;
+      if (pDesc->CS.pShaderBytecode && pDesc->CS.BytecodeLength &&
+          SUCCEEDED(microsoft::DXBCGetRootSignature(pDesc->CS.pShaderBytecode, &raw, &raw_size)) && raw_size) {
+        rootsig.bytecode = pDesc->CS.pShaderBytecode;
+        rootsig.bytecode_length = pDesc->CS.BytecodeLength;
+      } else {
+        use_rootsig = false;
+      }
     }
     rootsig.next = nullptr;
 
@@ -54,7 +66,7 @@ public:
     common.flags = {};
     common.type = SM50_SHADER_COMMON;
     common.metal_version = SM50_SHADER_METAL_310;
-    common.next = &rootsig;
+    common.next = use_rootsig ? (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig : nullptr;
 
     if (HRESULT hr = InitializeShader(pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))
       return hr;

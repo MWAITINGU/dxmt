@@ -689,6 +689,9 @@ static Res CaseBundle(ID3D12Device *dev) {
                                           IID_PPV_ARGS(&list))));
 
   Transition(list, rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  /* Bundles cannot set render targets themselves; the caller binds them and the
+   * bundle's recorded clear lands on them. */
+  list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   list->ExecuteBundle(bundle);
   Transition(list, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 

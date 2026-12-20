@@ -232,6 +232,22 @@ ExtractMTLInputLayoutElements(
   return S_OK;
 }
 
+/**
+ * A PSO may legally leave `pRootSignature` null when the shader carries its own
+ * `[RootSignature(...)]`, which the compiler stores as an RTS0 chunk inside the
+ * DXBC container. In that case the shader bytecode is the root signature source
+ * and may be handed to airconv; in every other case it must not be, or airconv
+ * fails to parse a blob that has no RTS0 at all.
+ */
+static bool
+ShaderCarriesRootSignature(const void *bytecode, SIZE_T length) {
+  if (!bytecode || !length)
+    return false;
+  const void *raw = nullptr;
+  UINT raw_size = 0;
+  return SUCCEEDED(microsoft::DXBCGetRootSignature(bytecode, &raw, &raw_size)) && raw_size != 0;
+}
+
 HRESULT
 MTLD3D12PipelineState::InitializeShader(
     D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
@@ -527,20 +543,24 @@ public:
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+      auto vs_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig;
       if (pDesc->pRootSignature) {
         rootsig.bytecode_length =
             static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
+        rootsig.next = &data_ia_layout;
+      } else if (ShaderCarriesRootSignature(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength)) {
         rootsig.bytecode = pDesc->VS.pShaderBytecode;
         rootsig.bytecode_length = pDesc->VS.BytecodeLength;
+        rootsig.next = &data_ia_layout;
+      } else {
+        // No root signature at all: compile without one instead of handing the
+        // shader's DXBC over as if it carried an RTS0 chunk.
+        vs_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ia_layout;
       }
-      rootsig.next = &data_ia_layout;
 
       SM50ShaderBitcode vs_bitcode;
 
-      if (SM50Compile(
-              shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
-          )) {
+      if (SM50Compile(shader_vs, vs_args, "vs_main", &vs_bitcode, &sm50_err)) {
         ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
         return E_FAIL;
       }
@@ -588,19 +608,21 @@ public:
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+      auto ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig;
       if (pDesc->pRootSignature) {
         rootsig.bytecode_length =
             static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
+        rootsig.next = &data_ps;
+      } else if (ShaderCarriesRootSignature(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)) {
         rootsig.bytecode = pDesc->PS.pShaderBytecode;
         rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+        rootsig.next = &data_ps;
+      } else {
+        ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
-      rootsig.next = &data_ps;
 
       SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(
-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
-          )) {
+      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
         ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
         return E_FAIL;
       }
@@ -889,19 +911,21 @@ public:
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+      auto ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig;
       if (pDesc->pRootSignature) {
         rootsig.bytecode_length =
             static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
+        rootsig.next = &data_ps;
+      } else if (ShaderCarriesRootSignature(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)) {
         rootsig.bytecode = pDesc->PS.pShaderBytecode;
         rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+        rootsig.next = &data_ps;
+      } else {
+        ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
-      rootsig.next = &data_ps;
 
       SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(
-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
-          )) {
+      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
         ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
         return E_FAIL;
       }
@@ -1124,19 +1148,21 @@ public:
 
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+      auto ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig;
       if (pDesc->pRootSignature) {
         rootsig.bytecode_length =
             static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
+        rootsig.next = &data_ps;
+      } else if (ShaderCarriesRootSignature(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)) {
         rootsig.bytecode = pDesc->PS.pShaderBytecode;
         rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+        rootsig.next = &data_ps;
+      } else {
+        ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
-      rootsig.next = &data_ps;
 
       SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(
-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
-          )) {
+      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
         ERR("Failed to compile ps shader");
         return E_FAIL;
       }

@@ -608,6 +608,15 @@ public:
    */
   void
   ClosePassForCounterSample() {
+    /**
+    A blit pass can only sample at an encoder boundary on every Mac, so it has to
+    be ended for the value to land even on a GPU that offers per-command sampling
+    elsewhere.
+    */
+    if (list_current_encoder_type_ == EncoderType::Blit) {
+      EndCommandListPass();
+      return;
+    }
     if (device_->SupportsPerCommandCounterSampling())
       return;
     /**
@@ -736,7 +745,7 @@ public:
       render->render_target_height = render_target_height;
       render->render_target_array_length = render_target_array_length;
       if (effective_rtvs == 0) {
-        render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+        render->default_raster_sample_count = pso_graphics_ ? std::max(1u, pso_graphics_->forced_sample_count) : 1u;
       }
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
@@ -1672,18 +1681,29 @@ public:
         Bundles inherit the caller's render targets, so splice into the caller's
         pass. When no pass is open yet, PreDraw() builds one from the state this
         list currently has bound, which is exactly what the bundle expects.
+
+        A bundle that only clears (a recorded ClearRenderTargetView without any
+        draw) carries all of its work in the prepass chain, and that needs no
+        pipeline state at all; only an actual draw requires one.
         */
-        if (!pso_graphics_) {
+        auto src = static_cast<RenderEncoderData *>(&pass);
+        bool const src_has_draws = src->cmd_head.next.ptr != nullptr;
+        if (src_has_draws && !pso_graphics_) {
           skipped++;
           continue;
         }
         if (list_current_encoder_type_ != EncoderType::Render) {
-          if (PreDraw() == DrawCallStatus::Invalid) {
+          // Ignore the status: with no PSO this still opens a pass that the
+          // prepass (clear) commands can be spliced into.
+          if (PreDraw() == DrawCallStatus::Invalid && src_has_draws) {
             skipped++;
             continue;
           }
         }
-        auto src = static_cast<RenderEncoderData *>(&pass);
+        if (list_current_encoder_type_ != EncoderType::Render) {
+          skipped++;
+          continue;
+        }
         auto dst = static_cast<RenderEncoderData *>(allocator_->encoder_current);
         dst->use_visibility_result = dst->use_visibility_result || src->use_visibility_result;
         SpliceCommandHead(dst->cmd_prepass_tail, src->cmd_prepass_head.next.ptr);
@@ -2163,6 +2183,17 @@ public:
     }
     case D3D12_QUERY_TYPE_TIMESTAMP: {
       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      /**
+      A timestamp is an encoder boundary and never an in-pass command. With no
+      pass open there is nothing to hang the boundary on, and the sample would
+      sit in the deferred queue until some later pass claimed it. In practice
+      that lost the very first sample of a list (it resolved as 0), so give it a
+      throwaway blit pass of its own and close it immediately.
+      */
+      if (heap->counter_sample_buffer_handle && list_current_encoder_type_ == EncoderType::Null) {
+        if (!PreBlit())
+          break;
+      }
       EmitCounterSample(heap->counter_sample_buffer_handle, Index, true);
       ClosePassForCounterSample();
       break;

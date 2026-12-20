@@ -25,6 +25,7 @@
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 #include "airconv_context.hpp"
+#include <cstring>
 
 #include "air_msad.h"
 #include "air_samplepos.h"
@@ -153,6 +154,34 @@ runOptimizationPasses(llvm::Module &M) {
 
   // Optimize the IR!
   MPM.run(M, MAM);
+
+  /**
+   * The pipeline above is deliberately a subset: it is enough to keep PSO
+   * compilation short, and for a shader that is mostly straight-line ALU that
+   * is all a compute kernel needs.
+   *
+   * A ray-marching or path-tracing kernel is the opposite case - its inner loop
+   * wants loop-invariant hoisting, unrolling and vectorization, none of which
+   * the subset runs. So allow the full per-module pipeline behind an env switch
+   * and let the caller decide: DXMT_D3D12_SHADER_OPT=o2 (or o3) runs LLVM's
+   * default pipeline on top of what is already done here.
+   *
+   * Note that this makes the translation slower, not the frame: the result is
+   * cached on disk like any other translation, so the cost is paid once.
+   */
+  enum EnvOptLevel { OPT_DEFAULT, OPT_O2, OPT_O3 } env_opt = OPT_DEFAULT;
+  if (const char *env = getenv("DXMT_D3D12_SHADER_OPT")) {
+    if (strcmp(env, "o2") == 0)
+      env_opt = OPT_O2;
+    else if (strcmp(env, "o3") == 0)
+      env_opt = OPT_O3;
+  }
+  if (env_opt != OPT_DEFAULT) {
+    ModulePassManager FullPM = PB.buildPerModuleDefaultPipeline(
+        env_opt == OPT_O3 ? OptimizationLevel::O3 : OptimizationLevel::O2
+    );
+    FullPM.run(M, MAM);
+  }
 }
 
 void

@@ -342,6 +342,45 @@ resolve / bundle / barrier 的条数、命令列表条数与提交耗时、新�
 D3D12 batch=0 dt=0.00ms fps=0.00 | pass r=2 c=0 b=3 | draw=7 dispatch=0 copy=3 clear=2 resolve=0 bundle=0 bar=3 | lists=1 submit=2.65ms | pso=2 shader=0 compile=0.00ms
 ```
 
+### 着色器优化开关的实测结论：不是杠杆（2026-12-20）
+
+账本把"慢在哪"定位到 GPU 的 compute kernel 之后，第一个嫌疑当然是编译质量。为此加了两个开关：
+
+| 开关 | 作用 |
+|---|---|
+| `DXMT_D3D12_SHADER_OPT=o2\|o3` | 在原有的精简 pass 管线之后，再跑一遍 LLVM 的默认整模块管线（含 LICM/展开/向量化） |
+| `DXMT_D3D12_FAST_MATH=1` | 给 DXBC 转换器里每个 `IRBuilder` 打开 `FastMathFlags::getFast()`，即允许重结合、FMA 收缩、近似倒数与近似开方 |
+
+Radiance（854×480、80 debris，每次清空缓存强制重编，取最后 20 帧中位数）：
+
+| 配置 | 帧间隔中位数 | FPS |
+|---|---|---|
+| 默认 | 632 / 719.5 / 740.5 / 747.9 ms | 1.35–1.58 |
+| `o2` | 719.1 ms | 1.39 |
+| `o3` | 709.9 ms | 1.41 |
+| `FAST_MATH=1` | 628.1 / 693.3 ms | 1.44–1.59 |
+| `FAST_MATH=1 + o3` | 741.1 ms | 1.35 |
+
+**跑一次的抖动就有 ±15%，比任何两个配置之间的差都大**——所以这两个开关在 Radiance 上分不出胜负。
+这不是"没测出来"就完事，得有个确定性的尺子，于是补了一个专门的探针：
+
+`dx12_alu.exe`（新增）跑一个固定网格、固定指令数的类 marching kernel（`length()` + 除法 + 依赖递进），
+410k 线程 × 128 次迭代 × 30 个 dispatch，CPU 侧围绕 fence 计时：
+
+| 配置 | 30 次 dispatch 总耗时 | 每次 dispatch |
+|---|---|---|
+| 默认 | 28.7 ms | 0.96 ms |
+| `FAST_MATH=1` | 28.8 ms | 0.96 ms |
+
+**两次完全一致**。按 M4 的 1280 条 FP32 lane 反推，每次迭代约 30 个周期——这正好是
+`sqrt + 除法 + normalize` 在严格 IEEE 下的真实成本。也就是说：**这里的代码生成没有明显浪费，
+问题不在全局开关上**。Radiance 的 670 ms/帧是它自己的每像素工作量（410k 像素、每像素几百次步进并带纹理采样），
+而不是我们的 IR 少做了某个优化。
+
+结论落在这里：全局优化开关留着（对将来的着色器可能有用、默认关闭零成本），但提速不能靠它；
+真要再往下走，得把那条 kernel 的 AIR 抓出来逐项看（纹理采样路径、寄存器压力、是否有 spill），
+那是逐着色器的活，不是一次开关的事。
+
 ## M4 实测到的那条硬边界
 
 本机（Apple M4）ObjC 探针结果：
@@ -653,6 +692,7 @@ meson compile -C build
 | 2026-12-20 | 时间戳偶发读 0 修掉：承载 pass 改为 1×1 单附件渲染 pass（`GetCounterCarrier()` + `DXMT_D3D12_COUNTER_CARRIER` 默认 `render`），8/8 非 0（blit 对照 5/8）；`dx12_smoke` 从 10/11 变成 11/11，四套用例全绿 |
 | 2026-12-20 | 曲面细分首次端到端实测通过（`dx12_tess.exe`，8 项全绿）：HS/DS 经 airconv 编成 mesh pipeline，域着色器把 patch 映射成圆盘，覆盖面积 0.713（factor 2）/ 0.784（factor 16）与 2F·sin(π/2F) 的几何推导一致；DXIL 侧细分代码存在但本机无 dxc 未实测，GS+HS 组合与 SO 仍是 `E_NOTIMPL` |
 | 2026-12-20 | 加逐帧账本 `DXMT_D3D12_PROFILE`（`=1` 每 Present 一行，`=2` 每批提交一行）：pass/draw/dispatch/copy/clear/resolve/bundle/barrier 计数 + 提交耗时 + PSO/着色器编译数与耗时。Radiance 实测：每帧 0 draw、0 render pass、2 个 compute dispatch，平均提交 0.113 ms，帧间隔从菜单 90 ms 涨到 670 ms——**CPU 侧不是瓶颈，整帧时间在 GPU 的 compute kernel 上** |
+| 2026-12-20 | 着色器优化开关实测：`DXMT_D3D12_SHADER_OPT=o2|o3`（追加 LLVM 整模块管线）与 `DXMT_D3D12_FAST_MATH=1`（每个 IRBuilder 打开 fast-math）。Radiance 上两者都在 ±15% 的跑次抖动内分不出胜负；新增确定性探针 `dx12_alu.exe`（410k 线程 × 128 次迭代的类 marching 循环）测得默认 28.7 ms / fast-math 28.8 ms（30 个 dispatch），即每次迭代约 30 周期、代码生成无明显浪费。结论：全局开关不是提速杠杆，下一步要逐着色器看 AIR |
 | 2026-12-20 | 拿 Godot 4.4（arm64）打了一次引擎级实测：能过设备创建与 Forward+ 初始化，最终卡在 Wine 缺 DirectComposition（`DCompositionCreateDevice` 返回 `E_NOTIMPL`），引擎文件已删；顺带修掉它暴露的真 bug——流式 PSO 用“子对象是否出现”判断计算管线，导致引擎（整套子对象 + 空字节码）被 `E_INVALIDARG` 拒绝，改为按字节码是否非空判断，并加回归用例（`dx12_queues` 11 项全绿） |
 
 ## 结论

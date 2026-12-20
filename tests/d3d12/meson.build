@@ -26,3 +26,7 @@ executable('dx12_queues', ['dx12_queues_test.cpp'],
 executable('dx12_tess', ['dx12_tess_test.cpp'],
   dependencies: [ lib_d3d12, lib_d3dcompiler ]
 )
+
+executable('dx12_alu', ['dx12_alu_bench.cpp'],
+  dependencies: [ lib_d3d12, lib_d3dcompiler ]
+)

@@ -369,6 +369,46 @@ The same switch works on the self-written probes (`DXMT_D3D12_PROFILE=2`), for e
 D3D12 batch=0 dt=0.00ms fps=0.00 | pass r=2 c=0 b=3 | draw=7 dispatch=0 copy=3 clear=2 resolve=0 bundle=0 bar=3 | lists=1 submit=2.65ms | pso=2 shader=0 compile=0.00ms
 ```
 
+### Shader optimisation switches measured: not the lever (2026-12-20)
+
+With the ledger putting the cost on the GPU's compute kernel, the first suspect is codegen quality, so two switches
+went in:
+
+| Switch | Effect |
+|---|---|
+| `DXMT_D3D12_SHADER_OPT=o2\|o3` | runs LLVM's default whole-module pipeline (LICM, unrolling, vectorisation) on top of the existing, deliberately small pass set |
+| `DXMT_D3D12_FAST_MATH=1` | gives every `IRBuilder` in the DXBC converters `FastMathFlags::getFast()`, allowing reassociation, FMA contraction, approximate reciprocal and approximate square root |
+
+Radiance (854x480, 80 debris, cache cleared before each run so it really recompiles, median of the last 20 frames):
+
+| Configuration | Median frame interval | FPS |
+|---|---|---|
+| default | 632 / 719.5 / 740.5 / 747.9 ms | 1.35-1.58 |
+| `o2` | 719.1 ms | 1.39 |
+| `o3` | 709.9 ms | 1.41 |
+| `FAST_MATH=1` | 628.1 / 693.3 ms | 1.44-1.59 |
+| `FAST_MATH=1 + o3` | 741.1 ms | 1.35 |
+
+**Run-to-run scatter alone is +/-15 %, wider than any difference between two configurations**, so Radiance cannot
+separate these switches. Rather than leave it there, the measurement needed a deterministic ruler:
+
+`dx12_alu.exe` (new) runs a fixed grid and a fixed instruction count: a marcher-shaped kernel (`length()`, a division,
+a dependent march step) over 410k threads x 128 iterations x 30 dispatches, timed on the CPU around a fence wait.
+
+| Configuration | Total for 30 dispatches | Per dispatch |
+|---|---|---|
+| default | 28.7 ms | 0.96 ms |
+| `FAST_MATH=1` | 28.8 ms | 0.96 ms |
+
+**Identical.** Back-of-envelope against the M4's 1280 FP32 lanes puts each iteration at roughly 30 cycles, which is
+exactly what `sqrt + division + normalize` costs under strict IEEE. In other words **the generated code is not
+obviously wasteful and the global flags are not where the time went**. Radiance's 670 ms is its own per-pixel work
+(410k pixels, hundreds of steps each with texture sampling), not a missing optimisation in our IR.
+
+So the switches stay (default off, zero cost, possibly useful for other shaders), but speed will not come from them.
+Going further means pulling that kernel's AIR out and looking at it item by item - texture sampling path, register
+pressure, spills - which is per-shader work, not a flag.
+
 ## The hard boundary found on M4
 
 ObjC probe results on this machine (Apple M4):
@@ -706,6 +746,7 @@ Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers
 | 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
 | 2026-12-20 | Tessellation verified end to end for the first time (`dx12_tess.exe`, 8/8): HS/DS go through airconv into a mesh pipeline, the domain shader maps the patch onto a disc, and coverage 0.713 (F=2) / 0.784 (F=16) matches the 2F*sin(pi/2F) geometry; DXIL tessellation is code-present but unverified (no dxc here), GS+HS and SO remain `E_NOTIMPL` |
 | 2026-12-20 | Per-frame ledger `DXMT_D3D12_PROFILE` added (`=1` one line per Present, `=2` one line per command-list batch): pass/draw/dispatch/copy/clear/resolve/bundle/barrier counts, submit time, PSO and shader compile counts with compile time. Radiance measured: 0 draws and 0 render passes per frame, 2 compute dispatches, 0.113 ms mean submit, frame interval 90 ms in the menu rising to 670 ms — **the CPU side is not the bottleneck, the frame time is the compute kernel on the GPU** |
+| 2026-12-20 | Shader optimisation switches measured: `DXMT_D3D12_SHADER_OPT=o2|o3` (LLVM's full module pipeline on top) and `DXMT_D3D12_FAST_MATH=1` (fast-math flags on every IRBuilder). On Radiance both are inside the +/-15 % run-to-run scatter; a deterministic probe `dx12_alu.exe` (410k threads x 128 iterations of a marcher-shaped loop) measures 28.7 ms default vs 28.8 ms with fast-math over 30 dispatches, i.e. about 30 cycles per iteration and no obvious waste. Conclusion: the global switches are not the lever; the next step is per-shader AIR inspection |
 | 2026-12-20 | Engine-level attempt with Godot 4.4 (arm64): device creation and Forward+ init go through, the run finally stops at Wine's missing DirectComposition (`DCompositionCreateDevice` returns `E_NOTIMPL`), engine files deleted; the real bug it exposed is fixed - the stream PSO tested compute pipelines by subobject *presence*, so an engine's whole-subobject set with empty bytecodes was rejected with `E_INVALIDARG`; the predicate now checks the bytecode, with a regression case (`dx12_queues` 11/11) |
 
 | 2026-12-20 | Six capability items landed and measured (`dx12_tiles.exe`, 20/20 green): SM 6.2 reporting with request clamping, enhanced barriers TRUE, writeable MSAA creation, independent front/back stencil masks, `CreateSwapChainForComposition` (headless composition chain), per-tile `CopyTiles` (byte-verified row order and tile bands); VRS plus Device11/12 and CL8/9 deliberately left out with the reason recorded |

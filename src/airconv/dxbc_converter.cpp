@@ -1,4 +1,5 @@
 #include "dxbc_converter.hpp"
+#include "airconv_fastmath.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/ShaderBinary.h"
 #include "airconv_error.hpp"
@@ -382,6 +383,7 @@ llvm::Error convert_dxbc_pixel_shader(
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {
@@ -505,6 +507,7 @@ llvm::Error convert_dxbc_compute_shader(
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {
@@ -670,6 +673,7 @@ llvm::Error convert_dxbc_vertex_shader(
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {

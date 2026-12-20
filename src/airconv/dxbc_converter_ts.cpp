@@ -1,6 +1,7 @@
 #include "air_signature.hpp"
 #include "airconv_error.hpp"
 #include "dxbc_converter.hpp"
+#include "airconv_fastmath.hpp"
 #include "dxil_converter.hpp"
 #include "nt/air_builder.hpp"
 #include "nt/dxbc_converter_base.hpp"
@@ -325,6 +326,7 @@ convert_dxbc_vertex_hull_shader(
   auto entry_bb_global = llvm::BasicBlock::Create(context, "entry", function);
   auto vertex_stage_end = llvm::BasicBlock::Create(context, "vertex_end", function);
   llvm::IRBuilder<> builder(entry_bb_global);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {
@@ -962,6 +964,7 @@ convert_dxbc_tesselator_domain_shader(
   auto generate_primitive = llvm::BasicBlock::Create(context, "generate_primitive", function);
   auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {

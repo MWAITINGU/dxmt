@@ -1,6 +1,7 @@
 #include "air_signature.hpp"
 #include "airconv_error.hpp"
 #include "dxbc_converter.hpp"
+#include "airconv_fastmath.hpp"
 #include "dxil_converter.hpp"
 #include "nt/air_builder.hpp"
 #include "llvm/IR/Constants.h"
@@ -175,6 +176,7 @@ convert_dxbc_geometry_shader(
   auto active_ = llvm::BasicBlock::Create(context, "active", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {
@@ -611,6 +613,7 @@ convert_dxbc_vertex_for_geometry_shader(
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
+  applyFastMathFlags(builder);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
       {

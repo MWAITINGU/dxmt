@@ -932,6 +932,34 @@ main() {
           "BC5 decodes (r,g) as (%u,%u,%u,%u)|(%u,%u,%u,%u)", bc5_l[0], bc5_l[1], bc5_l[2], bc5_l[3], bc5_r[0],
           bc5_r[1], bc5_r[2], bc5_r[3]);
 
+    /* A 2x2 tiling of the four targets, so the result can be looked at and not
+       only asserted: block compressed quads, the depth pass, target 1 of the
+       MRT pass and the sRGB target. */
+    {
+      FILE *f = fopen("dx12_caps2.ppm", "wb");
+      if (f) {
+        fprintf(f, "P6\n%u %u\n255\n", S * 2, S * 2);
+        /* P6 is three bytes per pixel; the targets are RGBA8. */
+        std::vector<unsigned char> out_row((size_t)S * 2 * 3);
+        for (UINT ty = 0; ty < 2; ty++) {
+          for (UINT y = 0; y < S; y++) {
+            for (UINT tx = 0; tx < 2; tx++) {
+              const unsigned char *src = (const unsigned char *)((ty == 0) ? (tx == 0 ? p4 : p3) : (tx == 0 ? p1 : p2)) +
+                                         (size_t)y * row_pitch;
+              for (UINT x = 0; x < S; x++) {
+                out_row[((size_t)tx * S + x) * 3 + 0] = src[x * 4 + 0];
+                out_row[((size_t)tx * S + x) * 3 + 1] = src[x * 4 + 1];
+                out_row[((size_t)tx * S + x) * 3 + 2] = src[x * 4 + 2];
+              }
+            }
+            fwrite(out_row.data(), 1, out_row.size(), f);
+          }
+        }
+        fclose(f);
+        printf("wrote dx12_caps2.ppm (%ux%u)\n", S * 2, S * 2);
+      }
+    }
+
     rb[0]->Unmap(0, nullptr);
     rb[1]->Unmap(0, nullptr);
     rb[2]->Unmap(0, nullptr);

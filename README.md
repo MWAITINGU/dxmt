@@ -226,6 +226,57 @@ uv 渐变、以及 188 的灰：
   两个调试用的开关随这次改动一起进来：`DXMT_D3D12_COUNTER_CARRIER=blit|compute|none` 选承载 pass
   （默认 blit），`dx12_smoke.exe <子串>` 只跑名字匹配的用例，便于单点反复测。
 
+## 真实 DX12 程序实测（2026-12-20）
+
+除了自写的探针，这一轮第一次把**第三方的真实 DX12 程序**跑进本后端：Radiance Benchmark
+（Gaming67，x86-64，光线步进 + compute 写 UAV 输出到背缓冲 + `CreateSwapChainForHwnd` + HDR 选项）。
+运行环境：Apple M4 + FineWine `wine-12.0-rc1`，把 `d3d12.dll` / `dxgi.dll` / `winemetal.dll` / `winemetal.so`
+放在 exe 同目录，`WINEPREFIX` 用测试瓶。
+
+![真实程序：Radiance Benchmark 在本后端上渲染的一帧（光线步进、彩色灯光、动态碎屑、地面阴影）](docs/images/realapp_radiance.png)
+
+画面是完整的：彩色砖块阵列、三处点光源的泛光、地面网格与阴影、被撞飞的碎屑、底部白色挡板，
+标题栏显示 `FPS: 1 | HDR: ON`。日志在 debug 级别下只有归档命中与 `shader cache: first hit (...),
+translation skipped` 两件事，**没有一条 warn/err**——说明这个程序用到的 DX12 面（D3D12 设备/队列/
+命令列表/根签名/描述符堆/PSO/计算管线/UAV/交换链 present/fence）都在已实现范围内。
+
+同一份 exe 在**不装我们的 DLL**（走 Wine 自带 vkd3d + MoltenVK）时直接失败：
+
+```
+Fatal error
+CreateDevice fallback (hr=0x80070057)
+```
+
+窗口白屏、一帧都没有。也就是说这个程序在当前 Wine 的 vkd3d 上**连设备都建不起来**，
+只有本后端能跑——这是"能跑"这件事最硬的对照。
+
+帧率（同一程序、同一机器，只看趋势）：
+
+| 内部分辨率 | FPS | Score |
+|---|---|---|
+| 854×480 | ~1.5 | 2800 |
+| 1920×928 | ~0.4 | 1000 |
+
+像素数差 4.35 倍、帧率差 3.75 倍，**基本线性**，所以瓶颈是光线步进本身的 GPU 负载，
+而不是"每帧固定开销"（每帧固定开销会表现为两个分辨率帧率接近）。绝对帧率偏低是这种
+"每像素几百步"的基准程序的正常量级，但也说明 compute 通路值得单独做吞吐标定（见 roadmap）。
+
+这一轮从真实程序里学到、并已修掉的一条：
+
+- **日志是文件流缓冲，真实程序被强杀/崩溃时整段丢光**。跑 Radiance 时日志文件停在 0 字节，
+  因为 `Logger::emitMsg` 只 `<<` 不 flush，而真实程序很少优雅退出。已改成逐行
+  `m_fileStream.flush()`：崩溃后仍能留下崩溃前的 trace。自写探针之所以没暴露这个问题，
+  是因为它们都正常 `return 0` 退出。
+
+同一轮里被排除掉的候选入口（记下来省下次的时间）：
+
+- **RetroArch 1.22.2**：`retroarch.exe` 的 `ImageBase` 固定 `0x400000`，且 PE 里**没有 `.reloc` 段**；
+  arm64ec 的 Wine 必须重定位它，于是 `failed to create main module ... status c0000018`
+  （日志里 `Need to relocate module from 000000004000000, but there are no relocation records`）。
+  这是 Wine/PE 侧的限制，与本后端无关，exe 本身连 main 都进不去。
+- **Godot 4.4**（上一轮）：能进本后端，但它是 `CreateSwapChainForComposition`（DComp 合成交换链）
+  加 16bit/SM 6.2 要求，属于要单独开工的两块，暂不作为回归入口。
+
 ## M4 实测到的那条硬边界
 
 本机（Apple M4）ObjC 探针结果：
@@ -401,6 +452,7 @@ meson compile -C build
 | 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC2/6H/7 字节往返、MRT、深度测试、sRGB 渲染目标（60 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
 | 2026-12-20 | 时间戳偶发为 0 定位到"空 encoder 边界采样"：blit 3/8、compute 3/8、不开 pass 0/8（各 8 次单跑），承载类型不是变量；新增 `DXMT_D3D12_COUNTER_CARRIER` 与 `dx12_smoke <子串>` 过滤 |
 | 2026-12-20 | PSO 归档实盘修复：Win32 路径转 Unix 再交 Metal（原来写进了 `<cache>/C:\...` 这种目录，归档永不落盘）；去掉自管的 `.tmp`+改名（会跟 Metal 内部搬运撞车并崩驱动），改直接写目标路径 + 写失败重试；新增 `DXMT_D3D12_PSO_CACHE_FLUSH`。实机：首跑写出 38,128 B，次跑 `opened existing archive`，渲染测试 0 失败 |
+| 2026-12-20 | **真实第三方 DX12 程序首跑**：Radiance Benchmark（x86-64，光线步进 + compute UAV + HWND 交换链）在本后端完整渲染，日志 0 warn/err、着色器缓存命中；同一 exe 走 Wine 自带 vkd3d 直接 `CreateDevice fallback (hr=0x80070057)` 建不起设备。顺带修掉日志文件流不 flush（真程序被强杀时日志全丢），并排除 RetroArch（PE 无 `.reloc`，Wine 拒绝加载）作为回归入口 |
 
 ## 结论
 

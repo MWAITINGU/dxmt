@@ -86,8 +86,13 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
           std::cerr << adjusted;
       }
 
-      if (m_fileStream)
+      if (m_fileStream) {
         m_fileStream << adjusted;
+        /* 真实程序经常被强杀或崩溃退出，缓冲日志会整段丢失（实测跑
+         * Radiance / Godot 时日志文件停在 0 字节）。这里按行落盘，
+         * 崩溃后仍能看到崩溃前发生了什么。 */
+        m_fileStream.flush();
+      }
     }
   }
 }

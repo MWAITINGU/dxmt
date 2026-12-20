@@ -379,6 +379,79 @@ COM 接口错了不会在编译期暴露）。因此 `OMSetFrontAndBackStencilRe
 `RSSetDepthBias`、`RSSetDepthBounds`、`OMSetDepthBounds`、Agility SDK 的
 `D3D12GetInterface` 仍不可达，`OPTIONS16.DynamicDepthBiasSupported` 保持 FALSE。
 
+## 曲面细分（tessellation）实测：DXBC 路径已可用（2026-12-20）
+
+之前只确认"HS/DS 的代码路径存在、能编译"，这次第一次**实跑验证**：`tests/d3d12/dx12_tess_test.cpp`
+（`dx12_tess.exe`）用 `D3DCompile` 现场编 `vs_5_0` / `hs_5_0` / `ds_5_0` / `ps_5_0`，画一个
+`D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST` 的 quad patch，域着色器把单位正方形**映射到圆盘**
+（半径钳制到 1，圆外区域压到边界上）。这个形状自带判据：直通 quad 会盖住四个角，细分出来的圆盘不会，
+而且覆盖面积随 tess factor 逼近 π/4。
+
+```
+  ok   plain VS/PS pipeline was created
+  ok   plain quad covers the frame (1.000)
+  ok   hull/domain pipeline was created (tess factor 2)
+  ok   hull/domain pipeline was created (tess factor 16)
+  coverage: factor 2 = 0.713, factor 16 = 0.784 (a circle is 0.785)
+  ok   the patch renders as a disc, not the full frame (0.784)
+  ok   frame corners stay empty (domain shader mapped the square onto a disc)
+  ok   a finer tess factor approximates the circle better (0.784 > 0.713)
+  ok   the domain location is interpolated at the centre (uv 0.502 0.498)
+
+8 checks, 0 failed
+```
+
+数值和几何推导对得上：quad 域 tess factor `F` 把圆盘边界变成 4F 段内接多边形，面积 2F·sin(π/2F)（相对真圆）：`F=2` → 0.707（实测 0.713）、`F=16` → 0.784（实测 0.784）。
+中心像素 uv = (0.502, 0.498) 说明域位置是真的在插值，不是逐角常量。
+
+结论：**HS/DS 这条路是通的**——pipeline 类（`MTLD3D12TessellationGraphicsPipelineStateImpl`，
+airconv `SM50CompileTessellationPipelineHull/Domain`）、绘制路径（`is_tess` + `threads_per_patch`
+折算成 mesh pipeline 的 object/mesh threadgroup）、间接绘制（`control_point_count`）都在同一条链上，
+这次是把它们端到端跑了一遍。DXIL 侧（dxc 编出来的 `hs_6_x`/`ds_6_x`）的签名解析与
+`hull_maximum_threads_per_patch` / `tessellation_domain` 在 `airconv/dxil_converter.cpp` 里也有，
+但**本机没有 dxc**，所以 DXIL 细分只是代码可读、未实测——这一条如实记为未验证。
+
+仍有两处真实缺口留在这里：GS 与 HS **同时存在**的管线（`Geo-Tess`）在几何管线类里直接
+`E_NOTIMPL`，以及 Stream Output（`SO`）在三个 PSO 类里都还是 `E_NOTIMPL`。
+
+## 引擎级实测：Godot 4.4 打到哪一步（2026-12-20）
+
+除了 Radiance 这类单一程序，这一轮还拿**完整的第三方引擎**试了一次：Godot 4.4（官方 arm64 Windows
+构建）跑 `--rendering-driver d3d12`，场景是一个带方向光阴影的球 + 地面（工程只有三行 tscn）。
+结论分两段：
+
+1. **引擎侧能进到设备创建之后。** Godot 日志里出现 `D3D12 12_0 - Forward+ - Using Device #0: Apple - Apple M4`，
+   说明设备、队列、描述符那整套初始化走通了；第一版失败点是**所有计算管线**都返回 `E_INVALIDARG`
+   （`Create(Compute)PipelineState failed with error 0x80070057`），见下面"流式 PSO 的判据错误"。
+   修掉之后这一批错误全部消失。
+2. **卡在 DirectComposition，不在 dxmt。** 之后 `swap_chain_resize` 在
+   `DCompositionCreateDevice` 处失败——Wine 的 `dcomp.dll` 对这个调用直接返回 `0x80004001 (E_NOTIMPL)`
+   （用一个二十行的探针程序单独确认过），而 Godot 的 D3D12 后端**无条件**要 DComp 来承载交换链。
+   这是 Wine 侧缺口，本后端无法绕过；因此 Godot 这条路停在这里，测试用的引擎文件已删除，不留在仓库里。
+
+这一步的净收益是下面这个真 bug 和它的回归用例，不是"跑通了引擎"。
+
+### 流式 PSO 的判据错误（真 bug，已修）
+
+`CreatePipelineState`（流式 PSO）在判断"这是不是计算管线"时，原来用的是**子对象是否出现过**：
+
+```c
+uint32_t incompatible_type = (1 << VS | 1 << AS | 1 << MS);
+if (defined_type & incompatible_type) { return E_INVALIDARG; }   // 旧
+```
+
+引擎的写法是把**整套子对象都发一遍**，用不到的阶段填 `{nullptr, 0}`（Godot 就是这么干的：计算管线里
+照样带 VS/AS/MS 子对象）。于是"计算管线 + 空 VS 子对象"被当成非法组合拒掉。判据改成**看字节码是否非空**：
+
+```c
+bool has_incompatible_shader = false;   // VS 子对象里 pShaderBytecode 非空才置位
+if (has_incompatible_shader) { return E_INVALIDARG; }
+```
+
+`dx12_queues.exe` 里加了回归用例：按 Godot 的形状发一整套子对象（VS/PS/DS/HS/GS/AS/MS 全为空），
+建计算管线并真跑一次 `Dispatch` 读回 64 个 lane。旧代码在这个用例上必失败（`E_INVALIDARG`），
+新代码通过。
+
 ## 已实现的范围（相对上游 `ca4f7fb`）
 
 | 方面 | 内容 |
@@ -544,6 +617,8 @@ meson compile -C build
 | 2026-12-20 | 六项能力推进落地并实测（`dx12_tiles.exe`，20 项全绿）：SM 6.2 上报 + 请求夹紧、增强屏障 TRUE、可写 MSAA 纹理创建、独立前后模板掩码、`CreateSwapChainForComposition`（headless 合成链）、`CopyTiles` 逐瓦片真搬运（行号与瓦片带字节校验）；VRS 与 Device11/12、CL8/9 明确不做并记录原因 |
 | 2026-12-20 | 引擎形态用例 `dx12_queues.exe`（COPY 队列往返 / 异步计算跨队列围栏 / 16×16 局部纹理上传）9 项全绿，说明队列与局部上传路径本身没有缺陷 |
 | 2026-12-20 | 时间戳偶发读 0 修掉：承载 pass 改为 1×1 单附件渲染 pass（`GetCounterCarrier()` + `DXMT_D3D12_COUNTER_CARRIER` 默认 `render`），8/8 非 0（blit 对照 5/8）；`dx12_smoke` 从 10/11 变成 11/11，四套用例全绿 |
+| 2026-12-20 | 曲面细分首次端到端实测通过（`dx12_tess.exe`，8 项全绿）：HS/DS 经 airconv 编成 mesh pipeline，域着色器把 patch 映射成圆盘，覆盖面积 0.713（factor 2）/ 0.784（factor 16）与 2F·sin(π/2F) 的几何推导一致；DXIL 侧细分代码存在但本机无 dxc 未实测，GS+HS 组合与 SO 仍是 `E_NOTIMPL` |
+| 2026-12-20 | 拿 Godot 4.4（arm64）打了一次引擎级实测：能过设备创建与 Forward+ 初始化，最终卡在 Wine 缺 DirectComposition（`DCompositionCreateDevice` 返回 `E_NOTIMPL`），引擎文件已删；顺带修掉它暴露的真 bug——流式 PSO 用“子对象是否出现”判断计算管线，导致引擎（整套子对象 + 空字节码）被 `E_INVALIDARG` 拒绝，改为按字节码是否非空判断，并加回归用例（`dx12_queues` 11 项全绿） |
 
 ## 结论
 

@@ -2190,6 +2190,10 @@ public:
     }
 
     uint32_t defined_type = 0;
+    /* Engines emit the full subobject set and leave irrelevant stages null (Godot
+       sends VS/AS/MS subobjects inside compute pipelines). Presence is therefore
+       not the discriminator; a non-null bytecode is. */
+    bool has_incompatible_shader = false;
 
     while (stream_start < stream_end) {
       if (stream_start + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) > stream_end) {
@@ -2226,6 +2230,7 @@ public:
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: {
         GET_STREAM_DATA(D3D12_SHADER_BYTECODE);
         desc_graphics.VS = subobject->data;
+        has_incompatible_shader |= subobject->data.pShaderBytecode != nullptr;
         break;
       }
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: {
@@ -2372,10 +2377,7 @@ public:
     }
 
     if (desc_cs.CS.pShaderBytecode) {
-      uint32_t incompatible_type =
-          (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS | 1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS |
-           1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
-      if (defined_type & incompatible_type) {
+      if (has_incompatible_shader) {
         ERR("CreatePipelineState: invalid compute pipeline state stream");
         return E_INVALIDARG;
       }

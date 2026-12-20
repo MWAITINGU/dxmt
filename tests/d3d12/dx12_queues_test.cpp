@@ -24,6 +24,14 @@
 #include <cstring>
 #include <vector>
 
+/* One subobject in a pipeline state stream. The layout matches what the backend
+   parses: a type enum followed by the payload, padded to pointer alignment. */
+template <typename Inner, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE TYPE>
+struct alignas(void *) StreamSubobject {
+  D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = TYPE;
+  Inner data = {};
+};
+
 static int g_failed = 0;
 static int g_total = 0;
 
@@ -442,6 +450,157 @@ main() {
       staging->Release();
     if (rb)
       rb->Release();
+  }
+
+
+  /* ---------------------------------------------------------------- 4
+   * A compute PSO built through the stream API with the *whole* subobject set.
+   * Real engines (Godot 4.4 does exactly this) emit VS/PS/DS/HS/GS/AS/MS
+   * subobjects with null bytecodes inside a compute pipeline; a backend that
+   * keys off subobject presence instead of non-null bytecode rejects them with
+   * E_INVALIDARG. The dispatch afterwards proves the stream PSO is usable and
+   * not just accepted. */
+  {
+    ID3DBlob *cs = Compile(kComputeHLSL, "cs_main", "cs_5_0");
+    ID3D12Resource *uav = nullptr, *rb = nullptr;
+    ID3D12RootSignature *rootsig = nullptr;
+    ID3D12PipelineState *spso = nullptr;
+    const UINT count = 64;
+    const UINT bytes = count * sizeof(unsigned);
+
+    if (cs) {
+      D3D12_ROOT_PARAMETER param = {};
+      param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+      param.Descriptor.ShaderRegister = 0;
+      param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+      D3D12_ROOT_SIGNATURE_DESC rsd = {};
+      rsd.NumParameters = 1;
+      rsd.pParameters = &param;
+      ID3DBlob *sig = nullptr;
+      if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr))) {
+        dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootsig));
+        sig->Release();
+      }
+    }
+
+    if (cs && rootsig) {
+      auto *default_heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+      auto *readback_heap = HeapProps(D3D12_HEAP_TYPE_READBACK);
+
+      auto ub = BufferDesc(bytes);
+      dev->CreateCommittedResource(default_heap, D3D12_HEAP_FLAG_NONE, &ub, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                   IID_PPV_ARGS(&uav));
+      auto rbd = BufferDesc(bytes);
+      dev->CreateCommittedResource(readback_heap, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                   IID_PPV_ARGS(&rb));
+
+      D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+      hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+      hd.NumDescriptors = 1;
+      ID3D12DescriptorHeap *heap = nullptr;
+      dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uavd = {};
+      uavd.Format = DXGI_FORMAT_UNKNOWN;
+      uavd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+      uavd.Buffer.NumElements = count;
+      uavd.Buffer.StructureByteStride = sizeof(unsigned);
+      dev->CreateUnorderedAccessView(uav, nullptr, &uavd, heap->GetCPUDescriptorHandleForHeapStart());
+
+      /* The stream: every graphics stage is present, all of them empty. */
+      D3D12_SHADER_BYTECODE empty = {};
+      StreamSubobject<ID3D12RootSignature *, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> sub_root;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> sub_vs;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> sub_ps;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS> sub_ds;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS> sub_hs;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS> sub_gs;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS> sub_as;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS> sub_ms;
+      StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS> sub_cs;
+      StreamSubobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK> sub_node;
+
+      sub_root.data = rootsig;
+      sub_vs.data = empty;
+      sub_ps.data = empty;
+      sub_ds.data = empty;
+      sub_hs.data = empty;
+      sub_gs.data = empty;
+      sub_as.data = empty;
+      sub_ms.data = empty;
+      sub_cs.data = {cs->GetBufferPointer(), cs->GetBufferSize()};
+      sub_node.data = 0;
+
+      struct {
+        decltype(sub_root) root;
+        decltype(sub_vs) vs;
+        decltype(sub_ps) ps;
+        decltype(sub_ds) ds;
+        decltype(sub_hs) hs;
+        decltype(sub_gs) gs;
+        decltype(sub_as) as;
+        decltype(sub_ms) ms;
+        decltype(sub_cs) cs;
+        decltype(sub_node) node;
+      } stream = {sub_root, sub_vs, sub_ps, sub_ds, sub_hs, sub_gs, sub_as, sub_ms, sub_cs, sub_node};
+
+      D3D12_PIPELINE_STATE_STREAM_DESC sd = {};
+      sd.pPipelineStateSubobjectStream = &stream;
+      sd.SizeInBytes = sizeof(stream);
+      /* The stream entry point lives on ID3D12Device2, not on the base device. */
+      ID3D12Device2 *dev2 = nullptr;
+      HRESULT hr = dev->QueryInterface(IID_PPV_ARGS(&dev2));
+      if (SUCCEEDED(hr))
+        hr = dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&spso));
+      if (dev2)
+        dev2->Release();
+      CHECK(SUCCEEDED(hr) && spso, "stream PSO: compute pipeline accepted with null VS/PS/DS/HS/GS/AS/MS hr=0x%08lx",
+            (unsigned long)hr);
+
+      if (spso) {
+        auto r = BeginList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, spso);
+        ID3D12DescriptorHeap *heaps[] = {heap};
+        r.list->SetDescriptorHeaps(1, heaps);
+        r.list->SetComputeRootSignature(rootsig);
+        r.list->SetComputeRootUnorderedAccessView(0, uav->GetGPUVirtualAddress());
+        r.list->Dispatch(1, 1, 1);
+        r.list->CopyBufferRegion(rb, 0, uav, 0, bytes);
+        r.list->Close();
+        RunAndWait(gqueue, r.list, fence, 20);
+        WaitFence(fence, 20);
+
+        void *out = nullptr;
+        D3D12_RANGE range = {0, (SIZE_T)bytes};
+        bool ok = false;
+        if (SUCCEEDED(rb->Map(0, &range, &out))) {
+          auto *v = (const unsigned *)out;
+          ok = true;
+          for (UINT i = 0; i < count; i++) {
+            if (v[i] != i * 2u + 1u) {
+              ok = false;
+              break;
+            }
+          }
+          rb->Unmap(0, nullptr);
+        }
+        CHECK(ok, "stream PSO: the dispatch through it produced the expected 64 lanes");
+        r.list->Release();
+        r.alloc->Release();
+      }
+      if (heap)
+        heap->Release();
+      if (spso)
+        spso->Release();
+    } else {
+      CHECK(false, "stream PSO: compute shader or root signature could not be prepared");
+    }
+    if (uav)
+      uav->Release();
+    if (rb)
+      rb->Release();
+    if (rootsig)
+      rootsig->Release();
+    if (cs)
+      cs->Release();
   }
 
   printf("\n%d checks, %d failed\n", g_total, g_failed);

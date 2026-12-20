@@ -413,6 +413,87 @@ slot off is a wild-pointer crash and no COM interface mistake shows up at compil
 Agility SDK's `D3D12GetInterface` stay unreachable, and `OPTIONS16.DynamicDepthBiasSupported`
 stays FALSE.
 
+## Tessellation measured: the DXBC path works (2026-12-20)
+
+Until now only "the HS/DS code path exists and compiles" was known. This is the first **end-to-end run**:
+`tests/d3d12/dx12_tess_test.cpp` (`dx12_tess.exe`) compiles `vs_5_0` / `hs_5_0` / `ds_5_0` / `ps_5_0` on the
+spot with `D3DCompile`, draws a `D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST` quad patch, and the domain
+shader maps the unit square **onto a disc** (radius clamped to 1, everything outside the circle collapses onto
+its boundary). The shape is its own oracle: a pass-through quad covers the frame corners, a tessellated disc
+does not, and the covered area converges on pi/4 as the tess factor rises.
+
+```
+  ok   plain VS/PS pipeline was created
+  ok   plain quad covers the frame (1.000)
+  ok   hull/domain pipeline was created (tess factor 2)
+  ok   hull/domain pipeline was created (tess factor 16)
+  coverage: factor 2 = 0.713, factor 16 = 0.784 (a circle is 0.785)
+  ok   the patch renders as a disc, not the full frame (0.784)
+  ok   frame corners stay empty (domain shader mapped the square onto a disc)
+  ok   a finer tess factor approximates the circle better (0.784 > 0.713)
+  ok   the domain location is interpolated at the centre (uv 0.502 0.498)
+
+8 checks, 0 failed
+```
+
+The numbers match the geometry: a quad-domain tess factor F turns the disc boundary into a 4F-gon inscribed
+in the circle, with area 2F*sin(pi/2F) relative to the disc - F=2 gives 0.707 (measured 0.713), F=16 gives
+0.784 (measured 0.784). The centre texel reads uv = (0.502, 0.498), so the domain location is genuinely
+interpolated rather than a per-corner constant.
+
+Conclusion: **the HS/DS route works** - the pipeline class (`MTLD3D12TessellationGraphicsPipelineStateImpl`
+with airconv `SM50CompileTessellationPipelineHull/Domain`), the draw path (`is_tess` plus `threads_per_patch`
+folded into the mesh pipeline's object/mesh threadgroup sizes) and the indirect path
+(`control_point_count`) are all on one chain, and this run walked it end to end. On the DXIL side (what dxc
+emits as `hs_6_x`/`ds_6_x`) the signature parsing and `hull_maximum_threads_per_patch` / `tessellation_domain`
+exist in `airconv/dxil_converter.cpp`, but **there is no dxc on this machine**, so DXIL tessellation is
+code-readable only and recorded as unverified.
+
+Two real gaps remain and are stated as such: a pipeline with GS and HS **at the same time** (`Geo-Tess`) hits
+`E_NOTIMPL` in the geometry pipeline class, and Stream Output (`SO`) is still `E_NOTIMPL` in all three PSO
+classes.
+
+## Engine-level run: how far Godot 4.4 got (2026-12-20)
+
+Besides single programs like Radiance, this round tried a **complete third-party engine**: Godot 4.4 (official
+arm64 Windows build) with `--rendering-driver d3d12`, running a scene with a shadow-casting sphere and a floor
+(the project is three lines of tscn). The result in two parts:
+
+1. **The engine gets past device creation.** Godot's log shows `D3D12 12_0 - Forward+ - Using Device #0: Apple -
+   Apple M4`, so device, queue and descriptor initialisation all went through. The first failure was that
+   **every compute pipeline** returned `E_INVALIDARG` (`Create(Compute)PipelineState failed with error
+   0x80070057`); see "The stream-PSO predicate bug" below. After the fix that whole batch of errors is gone.
+2. **It stops at DirectComposition, not at dxmt.** `swap_chain_resize` then failed in
+   `DCompositionCreateDevice` - Wine's `dcomp.dll` returns `0x80004001 (E_NOTIMPL)` for that call (confirmed
+   separately with a twenty-line probe), and Godot's D3D12 backend requires DComp unconditionally to host its
+   swap chain. That is a Wine gap this backend cannot route around, so the Godot line stops there and the engine
+   files were deleted rather than kept in the tree.
+
+The net gain from this step is the real bug below plus its regression test, not "an engine runs".
+
+### The stream-PSO predicate bug (real, fixed)
+
+`CreatePipelineState` (stream pipeline state) decided "is this a compute pipeline" from **whether a subobject
+appeared at all**:
+
+```c
+uint32_t incompatible_type = (1 << VS | 1 << AS | 1 << MS);
+if (defined_type & incompatible_type) { return E_INVALIDARG; }   // before
+```
+
+Engines emit the **whole subobject set** and fill unused stages with `{nullptr, 0}` (Godot does exactly that: a
+compute pipeline still carries VS/AS/MS subobjects). So "compute pipeline plus an empty VS subobject" was
+rejected as an illegal combination. The predicate now looks at **whether the bytecode is non-null**:
+
+```c
+bool has_incompatible_shader = false;   // set only when a VS subobject has pShaderBytecode
+if (has_incompatible_shader) { return E_INVALIDARG; }
+```
+
+`dx12_queues.exe` gained a regression case: emit the whole subobject set in Godot's shape (VS/PS/DS/HS/GS/AS/MS
+all empty), create the compute pipeline and actually run a `Dispatch` that reads back 64 lanes. The old code
+must fail that case (`E_INVALIDARG`); the new code passes.
+
 ## Implemented scope (relative to upstream `ca4f7fb`)
 
 | Area | Content |
@@ -587,6 +668,8 @@ Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers
 | 2026-12-20 | Flaky timestamps fixed with a 1x1 render-pass carrier (8/8 non-zero, blit now 5/8 for comparison); `dx12_smoke` 11/11; `dx12_queues.exe` added (COPY queue, async compute, partial upload, 9/9) |
 | 2026-12-20 | PSO archive fixed on disk: Win32 paths converted to Unix before Metal (they used to write into a `<cache>/C:\...` directory, so the archive never landed); removed the self-managed `.tmp` + rename (it collided with Metal's internal file shuffling and crashed the driver) in favour of writing the target path directly with retries; added `DXMT_D3D12_PSO_CACHE_FLUSH`. Measured: first run writes 38,128 B, second run `opened existing archive`, render test 0 failures |
 | 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
+| 2026-12-20 | Tessellation verified end to end for the first time (`dx12_tess.exe`, 8/8): HS/DS go through airconv into a mesh pipeline, the domain shader maps the patch onto a disc, and coverage 0.713 (F=2) / 0.784 (F=16) matches the 2F*sin(pi/2F) geometry; DXIL tessellation is code-present but unverified (no dxc here), GS+HS and SO remain `E_NOTIMPL` |
+| 2026-12-20 | Engine-level attempt with Godot 4.4 (arm64): device creation and Forward+ init go through, the run finally stops at Wine's missing DirectComposition (`DCompositionCreateDevice` returns `E_NOTIMPL`), engine files deleted; the real bug it exposed is fixed - the stream PSO tested compute pipelines by subobject *presence*, so an engine's whole-subobject set with empty bytecodes was rejected with `E_INVALIDARG`; the predicate now checks the bytecode, with a regression case (`dx12_queues` 11/11) |
 
 | 2026-12-20 | Six capability items landed and measured (`dx12_tiles.exe`, 20/20 green): SM 6.2 reporting with request clamping, enhanced barriers TRUE, writeable MSAA creation, independent front/back stencil masks, `CreateSwapChainForComposition` (headless composition chain), per-tile `CopyTiles` (byte-verified row order and tile bands); VRS plus Device11/12 and CL8/9 deliberately left out with the reason recorded |
 

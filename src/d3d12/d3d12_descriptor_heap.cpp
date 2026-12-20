@@ -168,8 +168,14 @@ public:
 
   virtual HRESULT
   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) {
-    if (Index >= descriptors_.size())
+    if (Index >= descriptors_.size()) {
+      /* Callers of Create*View cannot report a failure, so a descriptor written past
+         the end of the heap would otherwise vanish without a trace and only show up
+         much later as a shader reading zero. */
+      ERR("CreateShaderResourceView: descriptor index ", Index, " is outside a heap of ",
+          descriptors_.size(), " descriptors");
       return E_INVALIDARG;
+    }
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
     cpu_storage.SRVTexture.texture = Texture;

@@ -205,6 +205,9 @@ static void BuildBillboard(float cx, float cy, float cz, float half, bool clockw
 /* -------------------------------------------------------------------- HLSL */
 
 static const char *kSceneHLSL = R"(
+Texture2D albedoTexture : register(t0);
+SamplerState albedoPoint : register(s0);   /* static sampler, s0 */
+
 cbuffer Frame : register(b0) {
   row_major float4x4 world;
   row_major float4x4 viewproj;
@@ -231,8 +234,15 @@ VSOut vs_main(float3 p : POSITION, float3 n : NORMAL) {
 float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
   /* Winding probe: green for a front-facing triangle, magenta for a back-facing
      one. Deliberately unlit so the answer is unambiguous. */
-  if (params.w > 1.5)
-    return front ? float4(0.0, 1.0, 0.0, 1.0) : float4(1.0, 0.0, 1.0, 1.0);
+  if (params.w > 1.5) {
+    if (params.w < 2.5) {
+      return front ? float4(0.0, 1.0, 0.0, 1.0) : float4(1.0, 0.0, 1.0, 1.0);
+    }
+    /* Textured quad: the colours come straight out of a 8x8 checker texture, so the
+       two tints in the frame prove an SRV plus a sampler reached the shader. */
+    float2 uv = saturate((i.worldPos.xy - float2(-0.4, 2.0)) * 1.25);
+    return float4(albedoTexture.Sample(albedoPoint, uv).rgb, 1.0);
+  }
 
   float3 L = normalize(-lightDir.xyz);
   float3 V = normalize(cameraPos.xyz - i.worldPos);
@@ -466,23 +476,49 @@ static int RenderScene(ID3D12Device *dev) {
     return g_checks_failed + 1;
   }
 
-  /* ---- root signature: one CBV descriptor table ---- */
-  D3D12_DESCRIPTOR_RANGE range = {};
-  range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-  range.NumDescriptors = 1;
-  range.BaseShaderRegister = 0;
-  range.RegisterSpace = 0;
-  range.OffsetInDescriptorsFromTableStart = 0;
+  /* ---- root signature: a CBV table, an SRV table and one static sampler ---- */
+  D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+  ranges[0].NumDescriptors = 1;
+  ranges[0].BaseShaderRegister = 0;
+  ranges[0].RegisterSpace = 0;
+  ranges[0].OffsetInDescriptorsFromTableStart = 0;
+  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  ranges[1].NumDescriptors = 1;
+  ranges[1].BaseShaderRegister = 0; /* t0 */
+  ranges[1].RegisterSpace = 0;
+  ranges[1].OffsetInDescriptorsFromTableStart = 0;
 
-  D3D12_ROOT_PARAMETER param = {};
-  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  param.DescriptorTable.NumDescriptorRanges = 1;
-  param.DescriptorTable.pDescriptorRanges = &range;
-  param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_PARAMETER param[2] = {};
+  param[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  param[0].DescriptorTable.NumDescriptorRanges = 1;
+  param[0].DescriptorTable.pDescriptorRanges = &ranges[0];
+  param[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  param[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  param[1].DescriptorTable.NumDescriptorRanges = 1;
+  param[1].DescriptorTable.pDescriptorRanges = &ranges[1];
+  param[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+  D3D12_STATIC_SAMPLER_DESC static_sampler = {};
+  static_sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+  static_sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  static_sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  static_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  static_sampler.MipLODBias = 0.0f;
+  static_sampler.MaxAnisotropy = 1;
+  static_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+  static_sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+  static_sampler.MinLOD = 0.0f;
+  static_sampler.MaxLOD = 0.0f;
+  static_sampler.ShaderRegister = 0; /* s0 */
+  static_sampler.RegisterSpace = 0;
+  static_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
   D3D12_ROOT_SIGNATURE_DESC rs_desc = {};
-  rs_desc.NumParameters = 1;
-  rs_desc.pParameters = &param;
+  rs_desc.NumParameters = 2;
+  rs_desc.pParameters = param;
+  rs_desc.NumStaticSamplers = 1;
+  rs_desc.pStaticSamplers = &static_sampler;
   rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
   ID3DBlob *rs_blob = nullptr, *rs_err = nullptr;
@@ -575,6 +611,11 @@ static int RenderScene(ID3D12Device *dev) {
   BuildBillboard(1.55f, 1.95f, 0.0f, 0.22f, /*clockwise=*/false, verts, indices);
   const UINT probe_indices = 6; /* one quad per draw */
 
+  /* Textured quad, drawn with material 3: a single draw whose colour has to come
+     out of the checker texture. */
+  const UINT textured_start = (UINT)indices.size();
+  BuildBillboard(0.0f, 2.4f, 0.0f, 0.4f, /*clockwise=*/true, verts, indices);
+
   const UINT vb_bytes = (UINT)(verts.size() * sizeof(Vtx));
   const UINT ib_bytes = (UINT)(indices.size() * sizeof(uint16_t));
 
@@ -609,7 +650,7 @@ static int RenderScene(ID3D12Device *dev) {
   /* ---- frame constants: two 256-byte slots ---- */
   ID3D12Resource *cb = nullptr;
   {
-    auto d = BufferDesc(sizeof(FrameCB) * 4);
+    auto d = BufferDesc(sizeof(FrameCB) * 5);
     hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE, &d,
                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb));
     CHECK(SUCCEEDED(hr), "create constant buffer hr=0x%08lx", (unsigned long)hr);
@@ -626,8 +667,8 @@ static int RenderScene(ID3D12Device *dev) {
   Mat4 viewproj = MatMul(proj, view);
 
   if (cb) {
-    FrameCB frames[4] = {};
-    for (int i = 0; i < 4; i++) {
+    FrameCB frames[5] = {};
+    for (int i = 0; i < 5; i++) {
       Mat4 world = MatIdentity();
       memcpy(frames[i].world, world.m, sizeof(world.m));
       memcpy(frames[i].viewproj, viewproj.m, sizeof(viewproj.m));
@@ -645,7 +686,9 @@ static int RenderScene(ID3D12Device *dev) {
       frames[i].params[0] = 48.0f;  /* specular power */
       frames[i].params[1] = 0.18f;  /* ambient */
       frames[i].params[2] = 0.5f;   /* grid scale */
-      frames[i].params[3] = (float)i; /* 0 = sphere, 1 = ground, 2 = winding probe */
+      /* 0 = sphere, 1 = ground, 2 = winding probe (both probe draws share it),
+         3 = textured quad. */
+      frames[i].params[3] = i <= 1 ? (float)i : (i == 4 ? 3.0f : 2.0f);
     }
     /* The sphere gets a small rotation so its highlight is not axis aligned. */
     Mat4 rot = MatIdentity();
@@ -662,6 +705,48 @@ static int RenderScene(ID3D12Device *dev) {
     memcpy(p, frames, sizeof(frames));
 
     cb->Unmap(0, nullptr);
+  }
+
+  /* ---- checker texture, uploaded through a placed footprint ---- */
+  const UINT TW = 8, TH = 8, tex_row_pitch = 256; /* texture rows must be 256-aligned */
+  const unsigned char texel_a[4] = {25, 90, 240, 255};   /* blue */
+  const unsigned char texel_b[4] = {240, 215, 25, 255};  /* yellow */
+  ID3D12Resource *texture = nullptr, *tex_upload = nullptr;
+  {
+    auto d = Tex2DDesc(TW, TH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &d,
+                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+    CHECK(SUCCEEDED(hr), "create texture hr=0x%08lx", (unsigned long)hr);
+
+    auto du = BufferDesc((UINT64)tex_row_pitch * TH);
+    hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE, &du,
+                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&tex_upload));
+    CHECK(SUCCEEDED(hr), "create texture upload hr=0x%08lx", (unsigned long)hr);
+    if (texture && tex_upload) {
+      void *p = nullptr;
+      tex_upload->Map(0, nullptr, &p);
+      if (p) {
+        /* 4x4 blocks of 2x2 texels, so a point sampler shows both tints. */
+        auto *rows = (unsigned char *)p;
+        for (UINT y = 0; y < TH; y++) {
+          for (UINT x = 0; x < TW; x++) {
+            const unsigned char *src = (((x / 2) + (y / 2)) & 1) ? texel_b : texel_a;
+            memcpy(rows + y * tex_row_pitch + x * 4, src, 4);
+          }
+        }
+      }
+      tex_upload->Unmap(0, nullptr);
+    }
+  }
+
+  /* A second readback target so the texture contents can be verified on their own,
+     independently of the SRV path. */
+  ID3D12Resource *tex_readback = nullptr;
+  {
+    auto d = BufferDesc((UINT64)tex_row_pitch * TH);
+    hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_READBACK), D3D12_HEAP_FLAG_NONE, &d,
+                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex_readback));
+    CHECK(SUCCEEDED(hr), "create texture readback hr=0x%08lx", (unsigned long)hr);
   }
 
   /* ---- render target, depth, readback ---- */
@@ -713,7 +798,7 @@ static int RenderScene(ID3D12Device *dev) {
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsv_heap));
 
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 4;
+    hd.NumDescriptors = 6; /* five CBVs plus the texture SRV */
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cbv_heap));
     CHECK(SUCCEEDED(hr), "create descriptor heaps hr=0x%08lx", (unsigned long)hr);
@@ -731,12 +816,15 @@ static int RenderScene(ID3D12Device *dev) {
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbd = {};
     cbd.SizeInBytes = sizeof(FrameCB);
     cbd.BufferLocation = cb->GetGPUVirtualAddress();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
       D3D12_CPU_DESCRIPTOR_HANDLE slot = cbv_cpu;
       slot.ptr += (SIZE_T)i * cbv_stride;
       cbd.BufferLocation = cb->GetGPUVirtualAddress() + (UINT64)i * sizeof(FrameCB);
       dev->CreateConstantBufferView(&cbd, slot);
     }
+    D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = cbv_cpu;
+    srv_cpu.ptr += (SIZE_T)5 * cbv_stride;
+    dev->CreateShaderResourceView(texture, nullptr, srv_cpu);
   }
 
   /* ---- record ---- */
@@ -800,6 +888,52 @@ static int RenderScene(ID3D12Device *dev) {
     list->SetGraphicsRootDescriptorTable(0, slot_gpu);
     list->DrawIndexedInstanced(ground_indices, 1, sphere_indices, 0, 0);
 
+    /* Upload the checker texture, then make it readable in the pixel shader. */
+    if (texture && tex_upload) {
+      D3D12_TEXTURE_COPY_LOCATION dst = {};
+      dst.pResource = texture;
+      dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      dst.SubresourceIndex = 0;
+      D3D12_TEXTURE_COPY_LOCATION src = {};
+      src.pResource = tex_upload;
+      src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      src.PlacedFootprint.Footprint.Width = TW;
+      src.PlacedFootprint.Footprint.Height = TH;
+      src.PlacedFootprint.Footprint.Depth = 1;
+      src.PlacedFootprint.Footprint.RowPitch = tex_row_pitch;
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      if (tex_readback) {
+        /* Round trip the texels back so an empty texture and a broken SRV cannot be
+           confused with each other. */
+        Transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION rb_dst = {};
+        rb_dst.pResource = tex_readback;
+        rb_dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        rb_dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rb_dst.PlacedFootprint.Footprint.Width = TW;
+        rb_dst.PlacedFootprint.Footprint.Height = TH;
+        rb_dst.PlacedFootprint.Footprint.Depth = 1;
+        rb_dst.PlacedFootprint.Footprint.RowPitch = tex_row_pitch;
+        D3D12_TEXTURE_COPY_LOCATION rb_src = {};
+        rb_src.pResource = texture;
+        rb_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        rb_src.SubresourceIndex = 0;
+        list->CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, nullptr);
+        Transition(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      } else {
+        Transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      }
+
+      D3D12_GPU_DESCRIPTOR_HANDLE tex_cb = cbv_gpu;
+      tex_cb.ptr += (SIZE_T)4 * cbv_stride;
+      list->SetGraphicsRootDescriptorTable(0, tex_cb);
+      D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = cbv_gpu;
+      srv_gpu.ptr += (SIZE_T)5 * cbv_stride;
+      list->SetGraphicsRootDescriptorTable(1, srv_gpu);
+      list->DrawIndexedInstanced(probe_indices, 1, textured_start, 0, 0);
+    }
+
     /* Left pair: culling off, so both the clockwise and counter-clockwise quad
        reach the shader and SV_IsFrontFace separates them. */
     for (int i = 0; i < 2; i++) {
@@ -860,6 +994,7 @@ static int RenderScene(ID3D12Device *dev) {
       double luma_sum = 0.0, left_sum = 0.0, right_sum = 0.0;
       unsigned long long left_n = 0, right_n = 0;
       unsigned long long probe_front[2] = {0, 0}, probe_back[2] = {0, 0};
+      unsigned long long texel_blue = 0, texel_yellow = 0;
       double max_luma = 0.0, min_luma = 1e9;
 
       for (UINT y = 0; y < S; y++) {
@@ -878,6 +1013,13 @@ static int RenderScene(ID3D12Device *dev) {
             probe_front[half]++;
           else if (r > 0.55f && b > 0.55f && g < 0.35f)
             probe_back[half]++;
+
+          /* The checker texture's two tints: blue (25,90,240) and yellow
+             (240,215,25). Nothing else in the scene comes near either. */
+          if (b > 0.6f && r < 0.3f && g > 0.15f && g < 0.55f)
+            texel_blue++;
+          else if (r > 0.6f && g > 0.6f && b < 0.3f)
+            texel_yellow++;
 
           luma_sum += l;
           if (l > max_luma)
@@ -904,7 +1046,7 @@ static int RenderScene(ID3D12Device *dev) {
       const double right_avg = right_n ? right_sum / (double)right_n : 0.0;
 
       printf("\n-- render stats --------------------------------------------------\n");
-      printf("  draw calls                : 6 (sphere %u tris, ground %u tris, 4 winding probes)\n",
+      printf("  draw calls                : 7 (sphere %u tris, ground %u tris, 4 winding probes, 1 textured)\n",
              sphere_indices / 3, ground_indices / 3);
       printf("  coverage (non-background): %.1f%%\n", coverage * 100.0);
       printf("  mean luma                 : %.4f\n", mean_luma);
@@ -914,6 +1056,27 @@ static int RenderScene(ID3D12Device *dev) {
              probe_back[0]);
       printf("  winding probes (cull back): front %llu px, back %llu px\n", probe_front[1],
              probe_back[1]);
+      printf("  checker texture           : blue %llu px, yellow %llu px\n", texel_blue, texel_yellow);
+
+      /* Independently confirm what the texture actually holds: a texture that never
+         received its upload and a broken SRV look identical on screen otherwise. */
+      if (tex_readback) {
+        void *tp = nullptr;
+        if (SUCCEEDED(tex_readback->Map(0, nullptr, &tp)) && tp) {
+          const unsigned char *t = (const unsigned char *)tp;
+          char line[256];
+          int n = snprintf(line, sizeof(line), "  texture texels (0,0)(1,0)(0,1)(1,1):");
+          for (int i = 0; i < 4 && n > 0 && (size_t)n < sizeof(line); i++) {
+            const unsigned char *c = t + (i / 2) * tex_row_pitch + (i % 2) * 4;
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " (%u,%u,%u)", c[0], c[1], c[2]);
+          }
+          printf("%s\n", line);
+          const unsigned char *t00 = t;
+          CHECK(t00[0] == 25 && t00[1] == 90 && t00[2] == 240,
+                "the texture holds the uploaded texel (%u,%u,%u)", t00[0], t00[1], t00[2]);
+          tex_readback->Unmap(0, nullptr);
+        }
+      }
       printf("-----------------------------------------------------------------\n\n");
 
       CHECK(coverage > 0.15, "geometry covered the frame (%.1f%%)", coverage * 100.0);
@@ -931,6 +1094,16 @@ static int RenderScene(ID3D12Device *dev) {
             probe_front[1]);
       CHECK(probe_back[1] == 0, "a back-facing triangle is removed by CULL_MODE_BACK (%llu px)",
             probe_back[1]);
+
+      /* The SRV + static sampler path: both checker tints have to show up, and in
+         comparable amounts, or the texture never reached the shader. */
+      CHECK(texel_blue > 300, "the sampled texture shows its first tint (%llu px)", texel_blue);
+      CHECK(texel_yellow > 300, "the sampled texture shows its second tint (%llu px)", texel_yellow);
+      {
+        const double lo = texel_blue < texel_yellow ? (double)texel_blue : (double)texel_yellow;
+        const double hi = texel_blue < texel_yellow ? (double)texel_yellow : (double)texel_blue;
+        CHECK(hi > 0.0 && lo / hi > 0.3, "both checker tints cover a similar area (%.2f)", hi > 0.0 ? lo / hi : 0.0);
+      }
 
       /* Write it out so a human can look at it. Gamma-corrected for viewing;
        * the stats above are on the linear values. */

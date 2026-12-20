@@ -19,7 +19,7 @@
    **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
    1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
-   `dx12_render` 的八项画面/绕序断言全部通过。
+   `dx12_render` 的十二项画面/绕序/纹理断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
@@ -43,29 +43,43 @@
 | shared_handle / shared_by_name（name 导出 + 进程内句柄表） | 通过 |
 | queries / timestamps | 偶发失败：独立时间戳采样读回 0（约 3 次里 1 次，通过时全绿 11/11） |
 
-`dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾 + 绕序探针）：
+`dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾 + 绕序探针 + 纹理 quad）：
 
 ```
 -- render stats --------------------------------------------------
-  draw calls                : 6 (sphere 4096 tris, ground 2 tris, 4 winding probes)
-  coverage (non-background): 56.7%
-  mean luma                 : 0.2409
+  draw calls                : 7 (sphere 4096 tris, ground 2 tris, 4 winding probes, 1 textured)
+  coverage (non-background): 59.3%
+  mean luma                 : 0.2542
   min / max luma            : 0.0594 / 0.9926
-  sphere band left / right  : 0.2712 / 0.1888
+  sphere band left / right  : 0.2977 / 0.2181
   winding probes (cull off) : front 1319 px, back 1508 px
   winding probes (cull back): front 2487 px, back 0 px
+  checker texture           : blue 3378 px, yellow 3346 px
+  texture texels            : (25,90,240) (25,90,240) (25,90,240) (25,90,240)
 -----------------------------------------------------------------
-  ok  geometry covered the frame (56.7%)
+  ok  geometry covered the frame (59.3%)
   ok  a specular highlight exists (max luma 0.993)
-  ok  the light comes from the left (0.271 vs 0.189)
-  ok  the frame is neither black nor blown out (0.2409)
+  ok  the light comes from the left (0.298 vs 0.218)
+  ok  the frame is neither black nor blown out (0.2542)
   ok  SV_IsFrontFace reports the clockwise quad as front (1319 px)
   ok  SV_IsFrontFace reports the counter-clockwise quad as back (1508 px)
   ok  a front-facing triangle survives CULL_MODE_BACK (2487 px)
   ok  a back-facing triangle is removed by CULL_MODE_BACK (0 px)
+  ok  the texture holds the uploaded texel (25,90,240)
+  ok  the sampled texture shows its first tint (3378 px)
+  ok  the sampled texture shows its second tint (3346 px)
+  ok  both checker tints cover a similar area (0.99)
 ```
 
-后半段四项是新加的**绕序 / 剔除探针**：画面里放四块面向相机的 billboard，顺时针绕序
+最后四项是本轮新加的**纹理 / 采样器**用例：一张 8×8 的蓝黄棋盘纹理经 upload buffer +
+`CopyTextureRegion`（`RowPitch = 256`）填入 default 堆纹理，转 `PIXEL_SHADER_RESOURCE` 后由一个
+`Texture2D`/静态采样器（`s0`，POINT + CLAMP）在像素着色器里采样，画在一块面向相机的 quad 上。
+断言除了数蓝/黄像素，还把纹理再拷回 readback 缓冲比对纹素本身——否则"纹理没上传"和"SRV 没绑上"
+在画面上完全一样（都是黑的），这一轮就是靠这条才定位到问题。同时它也覆盖了
+`D3D12_SRV_DIMENSION_TEXTURE2D`、根签名里的静态采样器、以及同一根签名上两个 descriptor table
+（CBV 表 + SRV 表）共存。
+
+中间四项是**绕序 / 剔除探针**：画面里放四块面向相机的 billboard，顺时针绕序
 （D3D12 默认 `FrontCounterClockwise = FALSE` 下的正面）涂纯绿、逆时针涂纯品红；左边一对用
 `CULL_MODE_NONE` 画，右边一对换成 `CULL_MODE_BACK` 的第二个 PSO 画。读回后统计像素：
 不剔除时绿/品红都出现（`SV_IsFrontFace` 能区分两种绕序），开背面剔除后只剩绿色
@@ -90,7 +104,11 @@
    系统值本来就不参与插值，改为不查插值模式（`InputFrontFacing` / `InputSampleIndex` 直接定义）；
    顺带让 `D3D10_SB_INTERPOLATION_UNDEFINED` 回落到 `center_perspective`（D3DC 对未设置模式的
    约定）而不是断言。DXIL 路径本来就没这个问题。
-5. **测试侧**：`line` 是编译器关键字。另外第一次给地面叠 `SV_IsFrontFace` 双面光照时地面整块变暗，
+5. **描述符堆写越界是静默的**：`CreateShaderResourceView` 之类的入口返回 `void`，而堆的
+   `Add*View` 在索引越界时只返回 `E_INVALIDARG`，调用方拿不到，于是描述符写丢了、shader 读到 0。
+   本轮给 SRV 路径加了一条 `ERR`（打印索引与堆容量）。踩到的具体情形是：堆开 5 项却往索引 5 写 SRV。
+   D3D12 debug layer 会报这种错，dxmt 之前什么都不说。
+6. **测试侧**：`line` 是编译器关键字。另外第一次给地面叠 `SV_IsFrontFace` 双面光照时地面整块变暗，
    原因是测试几何本身：地面四边形按默认绕序算出来是**背面**（`front == false` → 法线取反 → 只吃环境光）。
    把四边形绕序改成顺时针正面后画面恢复。这条不是后端缺陷，但它顺带解释了上一轮"地面变暗"的现象。
 

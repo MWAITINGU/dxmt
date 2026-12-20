@@ -307,6 +307,41 @@ CreateDevice fallback (hr=0x80070057)
 - **Godot 4.4**（上一轮）：能进本后端，但它是 `CreateSwapChainForComposition`（DComp 合成交换链）
   加 16bit/SM 6.2 要求，属于要单独开工的两块，暂不作为回归入口。
 
+## 逐帧账本：`DXMT_D3D12_PROFILE`（2026-12-20 新增）
+
+帧率低是事实，"低在哪"以前只能靠猜。现在后端自己记账，两种粒度：
+
+```sh
+DXMT_D3D12_PROFILE=1 wine game.exe   # 每次 Present 打一行（有交换链的程序）
+DXMT_D3D12_PROFILE=2 wine probe.exe  # 每次 ExecuteCommandLists 打一行（无交换链的探针用这个）
+```
+
+一行里包含：帧间隔与据此算出的 FPS、三类编码器的 pass 数、draw / dispatch / copy / clear /
+resolve / bundle / barrier 的条数、命令列表条数与提交耗时、新建 PSO 数与着色器编译数与耗时。
+计数是原子的（命令列表可以多线程录制），每打一行就清零，因此一行严格对应一帧。
+
+实测（Radiance Benchmark，854×480，80 debris，同一台 M4）：
+
+| 指标 | 数值 |
+|---|---|
+| 每帧 draw | **0** |
+| 每帧 render pass | **0** |
+| 每帧 compute dispatch | 2 |
+| 每帧 blit pass | 1–2 |
+| 平均提交耗时 | **0.113 ms**（最大 3.03 ms，只出现在首帧） |
+| 帧间隔 | 菜单 90 ms（11 FPS）→ 开跑 670 ms（1.5 FPS） |
+
+结论很干净：**这个程序每帧的 CPU 侧只花 0.1 ms，整帧时间都在 GPU 上**，而且是纯 compute
+（零 draw、零 render pass，两个 dispatch 加一两次 blit）。所以 1.5 FPS 既不是后端编码慢，
+也不是 pass 切分碎——是光线步进 kernel 自己的 GPU 时间。这条把优化方向从"CPU 提交/pass 合并"
+直接改成了"compute kernel 的 MSL 质量（fast-math / half / 寄存器压力）"。
+
+同一开关也用在自写探针上（`DXMT_D3D12_PROFILE=2`），例如 `dx12_render.exe` 的一批：
+
+```
+D3D12 batch=0 dt=0.00ms fps=0.00 | pass r=2 c=0 b=3 | draw=7 dispatch=0 copy=3 clear=2 resolve=0 bundle=0 bar=3 | lists=1 submit=2.65ms | pso=2 shader=0 compile=0.00ms
+```
+
 ## M4 实测到的那条硬边界
 
 本机（Apple M4）ObjC 探针结果：
@@ -613,11 +648,11 @@ meson compile -C build
 | 2026-12-20 | 时间戳偶发为 0 定位到"空 encoder 边界采样"：blit 3/8、compute 3/8、不开 pass 0/8（各 8 次单跑），承载类型不是变量；新增 `DXMT_D3D12_COUNTER_CARRIER` 与 `dx12_smoke <子串>` 过滤 |
 | 2026-12-20 | PSO 归档实盘修复：Win32 路径转 Unix 再交 Metal（原来写进了 `<cache>/C:\...` 这种目录，归档永不落盘）；去掉自管的 `.tmp`+改名（会跟 Metal 内部搬运撞车并崩驱动），改直接写目标路径 + 写失败重试；新增 `DXMT_D3D12_PSO_CACHE_FLUSH`。实机：首跑写出 38,128 B，次跑 `opened existing archive`，渲染测试 0 失败 |
 | 2026-12-20 | **真实第三方 DX12 程序首跑**：Radiance Benchmark（x86-64，光线步进 + compute UAV + HWND 交换链）在本后端完整渲染，日志 0 warn/err、着色器缓存命中；同一 exe 走 Wine 自带 vkd3d 直接 `CreateDevice fallback (hr=0x80070057)` 建不起设备。顺带修掉日志文件流不 flush（真程序被强杀时日志全丢），并排除 RetroArch（PE 无 `.reloc`，Wine 拒绝加载）作为回归入口 |
-
 | 2026-12-20 | 六项能力推进落地并实测（`dx12_tiles.exe`，20 项全绿）：SM 6.2 上报 + 请求夹紧、增强屏障 TRUE、可写 MSAA 纹理创建、独立前后模板掩码、`CreateSwapChainForComposition`（headless 合成链）、`CopyTiles` 逐瓦片真搬运（行号与瓦片带字节校验）；VRS 与 Device11/12、CL8/9 明确不做并记录原因 |
 | 2026-12-20 | 引擎形态用例 `dx12_queues.exe`（COPY 队列往返 / 异步计算跨队列围栏 / 16×16 局部纹理上传）9 项全绿，说明队列与局部上传路径本身没有缺陷 |
 | 2026-12-20 | 时间戳偶发读 0 修掉：承载 pass 改为 1×1 单附件渲染 pass（`GetCounterCarrier()` + `DXMT_D3D12_COUNTER_CARRIER` 默认 `render`），8/8 非 0（blit 对照 5/8）；`dx12_smoke` 从 10/11 变成 11/11，四套用例全绿 |
 | 2026-12-20 | 曲面细分首次端到端实测通过（`dx12_tess.exe`，8 项全绿）：HS/DS 经 airconv 编成 mesh pipeline，域着色器把 patch 映射成圆盘，覆盖面积 0.713（factor 2）/ 0.784（factor 16）与 2F·sin(π/2F) 的几何推导一致；DXIL 侧细分代码存在但本机无 dxc 未实测，GS+HS 组合与 SO 仍是 `E_NOTIMPL` |
+| 2026-12-20 | 加逐帧账本 `DXMT_D3D12_PROFILE`（`=1` 每 Present 一行，`=2` 每批提交一行）：pass/draw/dispatch/copy/clear/resolve/bundle/barrier 计数 + 提交耗时 + PSO/着色器编译数与耗时。Radiance 实测：每帧 0 draw、0 render pass、2 个 compute dispatch，平均提交 0.113 ms，帧间隔从菜单 90 ms 涨到 670 ms——**CPU 侧不是瓶颈，整帧时间在 GPU 的 compute kernel 上** |
 | 2026-12-20 | 拿 Godot 4.4（arm64）打了一次引擎级实测：能过设备创建与 Forward+ 初始化，最终卡在 Wine 缺 DirectComposition（`DCompositionCreateDevice` 返回 `E_NOTIMPL`），引擎文件已删；顺带修掉它暴露的真 bug——流式 PSO 用“子对象是否出现”判断计算管线，导致引擎（整套子对象 + 空字节码）被 `E_INVALIDARG` 拒绝，改为按字节码是否非空判断，并加回归用例（`dx12_queues` 11 项全绿） |
 
 ## 结论

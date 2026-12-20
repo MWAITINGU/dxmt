@@ -18,6 +18,7 @@
 
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_occlusion_query.hpp"
+#include "d3d12_profile.hpp"
 #include "com/com_pointer.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
@@ -939,6 +940,7 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+    profile::bump(profile::counters().draws);
 
     BumpVisibilityResultOffset();
     if (status == DrawCallStatus::Geometry) {
@@ -1022,6 +1024,7 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+    profile::bump(profile::counters().draws);
 
     BumpVisibilityResultOffset();
     if (status == DrawCallStatus::Geometry) {
@@ -1164,6 +1167,7 @@ public:
   Dispatch(UINT X, UINT Y, UINT Z) {
     if (!PreDispatch())
       return;
+    profile::bump(profile::counters().dispatches);
 
     auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
     cmd_dispatch.type = WMTComputeCommandDispatch;
@@ -1235,6 +1239,7 @@ public:
       return;
     if (!PreBlit())
       return;
+    profile::bump(profile::counters().copies);
 
     auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
     cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -1254,6 +1259,7 @@ public:
       return;
     if (!PreBlit())
       return;
+    profile::bump(profile::counters().copies);
 
     auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
@@ -1706,6 +1712,7 @@ public:
 
     if (!pDst->texture || !pSrc->texture)
       return;
+    profile::bump(profile::counters().resolves);
 
     auto DstMips = pDst->texture->miplevelCount();
     auto DstLevel = DstSubresource % DstMips;
@@ -1829,6 +1836,7 @@ public:
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     if (!barriers || !Count)
       return;
+    profile::bump(profile::counters().barriers, Count);
     /**
      * A barrier carries no work of its own. What it does say is that the pass
      * currently open can no longer treat its tile memory as the newest copy:
@@ -1954,6 +1962,8 @@ public:
     dirty_state_.set(DirtyState::GraphicsPipelineState);
     dirty_state_.set(DirtyState::GraphicsRootArguments);
     dirty_state_.set(DirtyState::VertexBuffer);
+
+    profile::bump(profile::counters().bundles);
 
     if (!spliced && skipped) {
       WARN("ExecuteBundle: no recorded pass could be spliced (", skipped, " skipped)");
@@ -2174,6 +2184,7 @@ public:
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
       return;
+    profile::bump(profile::counters().clears);
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
@@ -2213,6 +2224,7 @@ public:
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
       return;
+    profile::bump(profile::counters().clears);
     if (Rects) {
       EndCommandListPass();
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);

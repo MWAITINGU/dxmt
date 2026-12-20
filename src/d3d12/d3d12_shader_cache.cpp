@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_shader_cache.hpp"
+#include "d3d12_profile.hpp"
 
 #include "config/config.hpp"
 #include "d3d12_device.hpp"
@@ -363,6 +364,9 @@ CompileShaderCached(
     cache.erase(cache_key);
     err = {};
   }
+
+  profile::bump(profile::counters().shader_compiles);
+  profile::ScopedTime profile_compile(profile::counters().compile_ns);
 
   SM50ShaderBitcode bitcode;
   SM50Error compile_error;

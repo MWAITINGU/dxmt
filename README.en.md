@@ -333,6 +333,42 @@ Candidate entry points ruled out in the same round (recorded to save time later)
   composition swap chain) plus 16-bit / SM 6.2, two separate pieces of work, so it is not used as a regression entry
   point for now.
 
+## Per-frame ledger: `DXMT_D3D12_PROFILE` (new, 2026-12-20)
+
+A low frame rate is a fact; *where* it goes used to be a guess. The backend now keeps its own books, at two grains:
+
+```sh
+DXMT_D3D12_PROFILE=1 wine game.exe   # one line per Present (programs with a swapchain)
+DXMT_D3D12_PROFILE=2 wine probe.exe  # one line per ExecuteCommandLists (probes without a swapchain)
+```
+
+Each line carries the frame interval and the FPS derived from it, the pass count per encoder type, the
+draw / dispatch / copy / clear / resolve / bundle / barrier counts, the command-list count and the submit time, and
+how many PSOs were created and how many shaders compiled, with the compile time. The counters are atomic (command
+lists may be recorded from several threads) and are reset on every line, so one line is exactly one frame.
+
+Measured (Radiance Benchmark, 854x480, 80 debris, same M4):
+
+| Metric | Value |
+|---|---|
+| draws per frame | **0** |
+| render passes per frame | **0** |
+| compute dispatches per frame | 2 |
+| blit passes per frame | 1-2 |
+| mean submit time | **0.113 ms** (max 3.03 ms, first frame only) |
+| frame interval | 90 ms in the menu (11 FPS) -> 670 ms once running (1.5 FPS) |
+
+The conclusion is clean: **the CPU side of a frame costs 0.1 ms and the whole frame time is on the GPU**, in pure
+compute (zero draws, zero render passes, two dispatches and one or two blits). So 1.5 FPS is neither slow encoding
+nor pass fragmentation — it is the ray-marching kernel's own GPU time. That moves the next step from "CPU
+submission / pass merging" to "the MSL quality of the compute kernel (fast-math, half, register pressure)".
+
+The same switch works on the self-written probes (`DXMT_D3D12_PROFILE=2`), for example one batch of `dx12_render.exe`:
+
+```
+D3D12 batch=0 dt=0.00ms fps=0.00 | pass r=2 c=0 b=3 | draw=7 dispatch=0 copy=3 clear=2 resolve=0 bundle=0 bar=3 | lists=1 submit=2.65ms | pso=2 shader=0 compile=0.00ms
+```
+
 ## The hard boundary found on M4
 
 ObjC probe results on this machine (Apple M4):
@@ -669,6 +705,7 @@ Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers
 | 2026-12-20 | PSO archive fixed on disk: Win32 paths converted to Unix before Metal (they used to write into a `<cache>/C:\...` directory, so the archive never landed); removed the self-managed `.tmp` + rename (it collided with Metal's internal file shuffling and crashed the driver) in favour of writing the target path directly with retries; added `DXMT_D3D12_PSO_CACHE_FLUSH`. Measured: first run writes 38,128 B, second run `opened existing archive`, render test 0 failures |
 | 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
 | 2026-12-20 | Tessellation verified end to end for the first time (`dx12_tess.exe`, 8/8): HS/DS go through airconv into a mesh pipeline, the domain shader maps the patch onto a disc, and coverage 0.713 (F=2) / 0.784 (F=16) matches the 2F*sin(pi/2F) geometry; DXIL tessellation is code-present but unverified (no dxc here), GS+HS and SO remain `E_NOTIMPL` |
+| 2026-12-20 | Per-frame ledger `DXMT_D3D12_PROFILE` added (`=1` one line per Present, `=2` one line per command-list batch): pass/draw/dispatch/copy/clear/resolve/bundle/barrier counts, submit time, PSO and shader compile counts with compile time. Radiance measured: 0 draws and 0 render passes per frame, 2 compute dispatches, 0.113 ms mean submit, frame interval 90 ms in the menu rising to 670 ms — **the CPU side is not the bottleneck, the frame time is the compute kernel on the GPU** |
 | 2026-12-20 | Engine-level attempt with Godot 4.4 (arm64): device creation and Forward+ init go through, the run finally stops at Wine's missing DirectComposition (`DCompositionCreateDevice` returns `E_NOTIMPL`), engine files deleted; the real bug it exposed is fixed - the stream PSO tested compute pipelines by subobject *presence*, so an engine's whole-subobject set with empty bytecodes was rejected with `E_INVALIDARG`; the predicate now checks the bytecode, with a regression case (`dx12_queues` 11/11) |
 
 | 2026-12-20 | Six capability items landed and measured (`dx12_tiles.exe`, 20/20 green): SM 6.2 reporting with request clamping, enhanced barriers TRUE, writeable MSAA creation, independent front/back stencil masks, `CreateSwapChainForComposition` (headless composition chain), per-tile `CopyTiles` (byte-verified row order and tile bands); VRS plus Device11/12 and CL8/9 deliberately left out with the reason recorded |

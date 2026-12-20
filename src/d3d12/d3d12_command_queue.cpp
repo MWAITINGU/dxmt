@@ -20,6 +20,7 @@
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
+#include "d3d12_profile.hpp"
 #include "dxgi_interfaces.h"
 #include "log/log.hpp"
 #include "util_env.hpp"
@@ -237,6 +238,8 @@ public:
 
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
+    profile::Timer profile_timer;
+    profile::bump(profile::counters().cmd_lists, Count);
     auto scope = StartCommitting();
     auto &cmdbuf = scope.inflight.cmdbuf;
     for (unsigned i = 0; i < Count; i++) {
@@ -450,6 +453,10 @@ public:
       if (visibility_buffer)
         scope.inflight.visibility_buffers.push_back(std::move(visibility_buffer));
     }
+    if (profile::enabled()) {
+      profile::counters().submit_ns.fetch_add(profile_timer.elapsed_ns(), std::memory_order_relaxed);
+      profile::batch_boundary();
+    }
   };
 
   void STDMETHODCALLTYPE SetMarker(UINT metadata, const void *data, UINT size) {};
@@ -533,6 +540,7 @@ public:
       cmdbuf.presentDrawable(drawable);
     scope.inflight.semaphore = hLantecyWaitable;
 
+    profile::frame_boundary();
     return S_OK;
   }
 
@@ -549,6 +557,7 @@ public:
     auto scope = StartCommitting();
     (void)after; // no drawable, so no minimum-duration present to schedule
     scope.inflight.semaphore = hLantecyWaitable;
+    profile::frame_boundary();
     return S_OK;
   }
 };

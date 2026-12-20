@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_device.hpp"
+#include "d3d12_profile.hpp"
 #include <cstdlib>
 #include <cstdio>
 #include <random>
@@ -529,11 +530,13 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+    profile::bump(profile::counters().pso_created);
     return dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
   };
 
   HRESULT STDMETHODCALLTYPE
   CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+    profile::bump(profile::counters().pso_created);
     return dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
   };
 

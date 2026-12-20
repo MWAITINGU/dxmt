@@ -18,7 +18,10 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "d3d12_pageable.hpp"
+#include "d3d12_profile.hpp"
 #include "dxmt_command_clear.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 
@@ -185,6 +188,14 @@ public:
   T *
   AllocatePass() {
     assert(!encoder_current);
+    if (profile::enabled()) {
+      if constexpr (std::is_same_v<T, RenderEncoderData>)
+        profile::bump(profile::counters().render_passes);
+      else if constexpr (std::is_same_v<T, BlitEncoderData>)
+        profile::bump(profile::counters().blit_passes);
+      else if constexpr (std::is_same_v<T, ComputeEncoderData>)
+        profile::bump(profile::counters().compute_passes);
+    }
     auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
     encoder_current = p;
     return p;

@@ -1,0 +1,517 @@
+# What this fork is: a D3D12 extension, debugged only on Apple M4, never tested with a real game
+
+中文版见 [README.md](README.md)。
+
+This repository is a personal fork of [3Shain/dxmt](https://github.com/3Shain/dxmt); the work branch is based on
+upstream `main` at `ca4f7fb`. It does exactly one thing: push the in-tree, previously experimental D3D12 backend
+forward, as close to the D3DMetal capability surface as it can get.
+
+**Work branch**: `local/d3d12-caps-debug` (all D3D12 changes live on this branch)　·　**Same notice**: `docs/FORK-D3D12-NOTICE.md`
+
+`main` follows upstream (currently `f9bff57`) and only adds this notice on top of it.
+
+## Three premises (read these before evaluating any conclusion below)
+
+1. **Debugged on Apple M4 only.** The query / counter / sampling paths were written against the Metal capabilities
+   measured on this machine. Nothing was validated on Intel Macs, AMD Macs, M1–M3 or the A series; behaviour on other
+   hardware may be completely different.
+2. **No game has ever been tested.** Validation reaches compile level plus the in-repo probes:
+   - arm64ec cross build passes (`.github/workflows/local-d3d12-build.yml`, artifact `d3d12-arm64ec`)
+   - every translation unit touched by a change compiles with mingw
+   - `src/dxmt/dxmt_command.metal` compiles with `xcrun metal`
+
+   The three windowless probes shipped in the repo have been run on this machine (Apple M4 + Wine 11.2 + arm64ec);
+   see "Local test results" below: `dx12_smoke` 10 passed / 1 failed (only the flaky timestamp read of 0, see
+   "Known defects"; the case passes as 11/11 when it does not hit), all twelve image / winding / texture assertions of
+   `dx12_render` pass, and all sixty assertions of `dx12_caps2` (compressed textures / MRT / depth / sRGB) pass.
+   Everything else — runtime correctness, performance, stability — is still unknown. "Implemented" in this document
+   means the code path exists and links, not that it behaves correctly inside a real application.
+3. **Personal testing only, non-commercial.** Not for commercial distribution or commercial products; see
+   `docs/LOCAL-EXPERIMENT-NOTICE.md` for license and disclaimer.
+
+In addition, this repository's `AGENTS.md` forbids using AI-generated code for upstream contributions. **Nothing on
+this branch is pushed upstream as a PR**; its value is as a design reference for the maintainer to judge by hand
+(the technical conclusions are collected in `docs/D3D12_ROADMAP.md`).
+
+## Local test results (Apple M4, Wine 11.2, arm64ec)
+
+GitHub Actions is no longer used (Actions is disabled on the fork, `workflow dispatch` returns 422). Instead the
+build runs locally: `toolchains/llvm-mingw` (clang 23) + `toolchains/wine` (11.2) + meson
+`--cross-file build-arm64ec.txt`, and `meson compile -C build` completes 200/200 targets.
+
+`dx12_smoke.exe` (interface / capability / command-path cases):
+
+| Case group | Result |
+|---|---|
+| device_interfaces / feature_support / rootsig / descriptor heaps | pass |
+| pipeline_library (incl. PS root-signature linking) | pass |
+| bundle (incl. Clear replay, set-RT-before-record) | pass |
+| shared_handle / shared_by_name (name export + in-process handle table) | pass |
+| queries / timestamps | flaky: a standalone timestamp sample reads back 0 (roughly 1 run in 3; 11/11 when it does not hit) |
+
+`dx12_render.exe` (a pure DX12 mini renderer: sphere + ground grid + directional light + specular + distance fog +
+winding probes + textured quad):
+
+```
+-- render stats --------------------------------------------------
+  draw calls                : 7 (sphere 4096 tris, ground 2 tris, 4 winding probes, 1 textured)
+  coverage (non-background): 59.3%
+  mean luma                 : 0.2542
+  min / max luma            : 0.0594 / 0.9926
+  sphere band left / right  : 0.2977 / 0.2181
+  winding probes (cull off) : front 1319 px, back 1508 px
+  winding probes (cull back): front 2487 px, back 0 px
+  checker texture           : blue 3378 px, yellow 3346 px
+  texture texels            : (25,90,240) (25,90,240) (25,90,240) (25,90,240)
+-----------------------------------------------------------------
+  ok  geometry covered the frame (59.3%)
+  ok  a specular highlight exists (max luma 0.993)
+  ok  the light comes from the left (0.298 vs 0.218)
+  ok  the frame is neither black nor blown out (0.2542)
+  ok  SV_IsFrontFace reports the clockwise quad as front (1319 px)
+  ok  SV_IsFrontFace reports the counter-clockwise quad as back (1508 px)
+  ok  a front-facing triangle survives CULL_MODE_BACK (2487 px)
+  ok  a back-facing triangle is removed by CULL_MODE_BACK (0 px)
+  ok  the texture holds the uploaded texel (25,90,240)
+  ok  the sampled texture shows its first tint (3378 px)
+  ok  the sampled texture shows its second tint (3346 px)
+  ok  both checker tints cover a similar area (0.99)
+```
+
+The frame actually read back (512×512, exported by `dx12_render.exe` itself as PPM and converted to PNG, no second
+gamma applied):
+
+![dx12_render: one frame rendered by the D3D12 backend on this machine](docs/images/dx12_render.png)
+
+The image maps one-to-one onto the assertions: a lit sphere in the middle (highlight upper-left, peak 0.993), an
+orthographic grid floor below it, two green/magenta billboard pairs on the left as winding probes (green = clockwise
+front face, magenta = counter-clockwise back face; the right pair loses its magenta once back-face culling is on),
+and a blue/yellow checkerboard quad at the lower right. No shadows, no post-processing — this frame only proves that
+"vertex / pixel pipeline, depth, culling, textures and samplers run on Metal"; it proves nothing about image quality.
+
+The last four checks are the **texture / sampler** cases added in that round: an 8×8 blue/yellow checker texture is
+uploaded through an upload buffer + `CopyTextureRegion` (`RowPitch = 256`) into a default-heap texture, transitioned
+to `PIXEL_SHADER_RESOURCE`, and sampled in the pixel shader by a `Texture2D` with a static sampler (`s0`, POINT +
+CLAMP) on a camera-facing quad. Besides counting blue/yellow pixels, the test copies the texture back and compares
+the texels themselves — otherwise "texture never uploaded" and "SRV not bound" look identical on screen (both
+black), and that copy-back is exactly how the bug was found. It also covers `D3D12_SRV_DIMENSION_TEXTURE2D`, a
+static sampler in the root signature, and two descriptor tables (CBV table + SRV table) coexisting in one root
+signature.
+
+The four middle checks are the **winding / culling probes**: four camera-facing billboards, clockwise quads (the
+front face under D3D12's default `FrontCounterClockwise = FALSE`) painted pure green and counter-clockwise ones pure
+magenta; the left pair is drawn with `CULL_MODE_NONE`, the right pair with a second PSO using `CULL_MODE_BACK`.
+Pixel counts after readback: with culling off both green and magenta appear (`SV_IsFrontFace` distinguishes the two
+windings); with back-face culling on only green remains (magenta drops to 0, so what got culled was the back face,
+not the front). This also pins down "is the cull direction inverted", which matters because real games cull
+everything — an inverted direction makes whole meshes disappear.
+
+Defects that this round exposed and fixed:
+
+1. **A null root signature was treated as RTS0**: with `pDesc->pRootSignature == nullptr` the shader's own DXBC was
+   fed to airconv as a root signature, tripping an `invalid root signature blob` assert. Now the rootsig data item is
+   only chained when the shader really embeds `[RootSignature]` (both graphics and compute paths).
+2. **Clear inside a bundle was dropped**: `ExecuteBundle` only handled Render/Compute/Blit passes, so Clear fell into
+   `skipped`; on top of that the outer loop walked `encoder_lists_`, which stores only Null list heads, while real
+   passes hang off `head.next`, so concatenation never worked at all. Now it walks both levels and handles
+   `EncoderType::Clear`.
+3. **Shared textures were not shareable**: `InitializeSharedAllocation` allocated a plain texture (mach port always
+   0), and Metal only shares private-storage textures. Added `Shared` + `CpuInvisible` flags, plus a fallback to
+   name-based export + in-process handle table when `D3DKMTShareObjects` is unavailable; also fixed a bit-width
+   mismatch in the shared-handle encoding in `d3d12_device.cpp` (the magic's bit 44 collided with the 48-bit mask,
+   so every handle failed to parse).
+4. **Reading `SV_IsFrontFace` in a pixel shader asserted immediately**: the `DCL_INPUT_PS_SGV` branch fed the system
+   value's `InterpolationMode` to `to_air_interpolation` unconditionally, while the compiler often fills
+   `D3D10_SB_INTERPOLATION_UNDEFINED` for `SV_IsFrontFace`, falling into `default: assert(0)` and making the whole
+   pixel shader uncompilable. System values do not interpolate, so the mode is no longer consulted
+   (`InputFrontFacing` / `InputSampleIndex` are defined directly); `D3D10_SB_INTERPOLATION_UNDEFINED` now falls back
+   to `center_perspective` (the D3DC convention for an unset mode) instead of asserting. The DXIL path never had
+   this problem.
+5. **Out-of-bounds descriptor-heap writes were silent**: entry points such as `CreateShaderResourceView` return
+   `void`, and the heap's `Add*View` only returned `E_INVALIDARG` on an out-of-range index, so the caller never saw
+   it, the descriptor was lost and the shader read 0. An `ERR` (printing index and heap capacity) was added to the
+   SRV path. The concrete case: a heap with 5 entries receiving an SRV at index 5. The D3D12 debug layer reports
+   this; dxmt used to say nothing.
+6. **Test side**: `line` is a compiler keyword. Also, the first attempt at two-sided `SV_IsFrontFace` lighting made
+   the whole ground dark — because of the test geometry itself: the ground quad's default winding came out as a
+   **back face** (`front == false` → normal flipped → ambient only). Switching the quad to clockwise front face
+   restored the image. Not a backend defect, but it explains the "dark ground" from the previous round.
+
+### `dx12_caps2.exe`: what must be verified before deferred rendering
+
+The second probe asks one question: for a G-Buffer renderer's dependency list, did the backend get it right?
+All sixty assertions are green:
+
+```
+-- second capability probe --------------------------------------
+  ok  a zero-binding full screen draw reaches the target (255,0,255)
+  ok  target 0 holds the solid colour (255,0,0)
+  ok  target 1 holds the interpolated uv (128,127,0)
+  ok  an sRGB target encodes 0.5 linear as 188 (want 188)
+  ok  the nearer quad wins the depth test (255,0,0)
+  ok  the farther quad survives outside the near one (0,0,255)
+  ok  BC1 decodes red|blue (255,0,0)|(0,0,255)
+  ok  BC3 decodes red|blue (255,0,0)|(0,0,255)
+  ok  BC4 decodes 200|60 (200)|(60)
+  ok  BC5 decodes (r,g) as (200,60,0,255)|(60,200,0,255)
+  ok  the BC1 blocks survive a texture round trip unchanged
+  ok  the BC2 blocks survive a texture round trip unchanged
+  ok  the BC6H blocks survive a texture round trip unchanged
+  ok  the BC7 blocks survive a texture round trip unchanged
+  (the rest are resource-creation and footprint self-checks)
+```
+
+It also writes `dx12_caps2.ppm`: the BC quad, the depth image, MRT target 1 and the sRGB target stitched into a 2×2.
+Four BC quads (red|blue, red|blue, dark red|darker, orange|green), the depth image (blue background + red square in
+the middle), the uv gradient of MRT target 1 and the 188 grey of an sRGB target are visible at a glance:
+
+![dx12_caps2: four targets stitched into a 2×2](docs/images/dx12_caps2.png)
+
+Top-left: four BC quads (BC1 red|blue, BC3 red|blue, BC4 dark red|darker, BC5 orange|green). Top-right: the depth
+image (blue background + red square in the middle; deep blue is the far quad occluded by the near one). Bottom-left:
+the uv gradient of MRT target 1. Bottom-right: the grey at 188 produced by writing 0.5 linear into an sRGB target.
+
+It pins down:
+
+- **Compressed textures (BC1/BC3/BC4/BC5)**: an 8×8 texture is packed into an upload buffer following the layout
+  returned by `GetCopyableFootprints`, copied into a default heap with `CopyTextureRegion`, drawn into the four
+  quadrants with POINT sampling, and the decoded colours are compared one by one. BC2 / BC6H / BC7 are only checked
+  at **byte level** (upload → texture → readback, memcmp per block): how a block decodes is Metal's business, how it
+  is moved is the backend's, and separating them keeps "decodes right but moves wrong" from being confused with
+  "not implemented". BC4/BC5 use **equal endpoints** (`r0 == r1`) so every index decodes to the same value and the
+  assertion does not depend on the hardware's interpolation rules.
+- **Multiple render targets**: one PSO with two RTs; `SV_Target0` gets a solid colour and `SV_Target1` the
+  interpolated uv. The two images differ, so "wrote only RT0" is caught (RT1's centre must be 128,127,0, not 0).
+- **Depth**: `D32_FLOAT` with `DepthEnable/DEPTH_WRITE_MASK_ALL/LESS`, far blue quad first, near red quad second. The
+  centre must be red (near wins); corners outside the near quad must stay blue (the far one is still there).
+- **sRGB render target**: writing 0.5 linear into `R8G8B8A8_UNORM_SRGB` must read back about 188 — the write side is
+  encoded by hardware, so a backend that builds the texture as UNORM reads 128 here.
+
+Backend defects fixed in that round (all on the BC path; compressed textures were **completely unusable** before):
+
+1. **`GetCopyableFootprints` gave up on BC formats**: `MTL_DXGI_FORMAT_DESC.BytesPerTexel` is 0 for BC (a block has
+   no "single texel"), the footprint computation read 0, logged `ERR` and returned total = 0, so applications never
+   got a layout and no BC texture could be uploaded. Now BC uses `BlockSize` (8 or 16 bytes) for the row byte count.
+2. **`CopyTextureRegion` used offset 0 for BC**: both buffer→texture and texture→buffer computed the block offset as
+   `(x / 4) * BytesPerTexel`, again losing the horizontal offset because `BytesPerTexel == 0`; only fully
+   row-aligned copies happened to work. Now BC uses `BlockSize`.
+3. **Wrong block-alignment check in `WriteToSubresource` / `ReadFromSubresource`**: it tested
+   `box & (BlockSize - 1)`, i.e. treated the **block width in bytes** (8 or 16) as a **pixel alignment
+   requirement**, rejecting legal block boundaries such as `x = 4`. Now it checks 4-pixel alignment.
+
+Two test-side pitfalls worth recording:
+
+- **Zero-initialised `D3D12_GRAPHICS_PIPELINE_STATE_DESC.SampleMask` masks out every sample**: `Clear*View` still
+  works, but draws write no pixel at all, which looks like "the backend does not render". The first run of this probe
+  came out fully black for this reason; a "zero-binding full-screen triangle" control case is what separated it from
+  a real defect.
+- **A BC texture must finish uploading *before* the draw that samples it**; if `CopyTextureRegion` is recorded after
+  the draw, the texture is still `COPY_DEST` and sampling reads an empty texture — the symptom is indistinguishable
+  from "BC not implemented at all".
+
+## Disconfirmed "suspected defects" (falsified by experiment, do not act on them again)
+
+- **"Rebinding a root descriptor table to a non-zero offset inside one descriptor heap does not take effect" — wrong,
+  already falsified.** The second draw seemed to read the first slot, and it was recorded as a backend defect.
+  Bisection later proved the backend was right and the test was wrong: its `struct FrameCB` was only 176 bytes while
+  the second CBV was created at a 256-byte stride, so `memcpy` wrote the second record at +176 and the second draw
+  got a misaligned / out-of-range CBV. The decisive experiment pointed two CBVs at the **same** VA (still in `base`
+  and `base + 32` tables) and the frame became complete immediately. The fix is to declare `FrameCB` as
+  `alignas(256)` and place records on a 256-byte stride. **The root descriptor table offset path was always fine**;
+  multiple CBVs in one heap are verified working.
+
+## Known defects (exposed by real runs, not fixed yet)
+
+- **The `D3DCompile` failure path crashes**: a compile error is followed by `libc++abi: Pure virtual function
+  called!`; the error message prints but the process exits afterwards.
+- **Standalone timestamp samples randomly read 0 (localised to "empty encoder", not fixed).** `EndQuery(TIMESTAMP)`
+  with no open pass must open a one-shot pass that only carries boundary samples, because Apple only supports encoder
+  boundary sampling. The old conclusion was "reads 0 about 1 run in 3"; this round split it into three measurable
+  variables, 8 runs each, running only `dx12_smoke timestamp`:
+
+  | Carrier pass | Non-zero runs |
+  |---|---|
+  | one-shot blit (original implementation) | 3 / 8 |
+  | one-shot compute | 3 / 8 |
+  | no pass, sample left for the next real pass | 0 / 8 |
+
+  So **the carrier type is not the variable**: blit and compute tie, and no pass always yields 0. On failure both
+  samples read 0 together (all lost within one command buffer); on success both increment normally. Combined with
+  the device capabilities (`AtStageBoundary` is YES, `AtBlitBoundary` / `AtDispatchBoundary` are NO) the inference is
+  that "boundary sampling on an empty encoder" is unreliable on M4 as a whole, and the only supported point is the
+  render pass stage boundary. The next candidate carrier is a **1×1 single-attachment render pass** (one clear is
+  enough), at the cost of keeping a 1×1 texture alive on the device; not done this round.
+
+  The four earlier experiments (stuffing fill/copy into the pass is worse, shared/private storage makes no
+  difference, sampling pinned at the start boundary does not help) still hold and agree: they are different faces of
+  the same "empty encoder" problem. **Known impact**: only isolated timestamps (with no render/compute pass
+  accompanying them in the list) hit it; per-pass timestamps in a normal game go through Render/Compute pass
+  boundaries and are correct in practice.
+
+  Two debug switches came with this change: `DXMT_D3D12_COUNTER_CARRIER=blit|compute|none` picks the carrier pass
+  (blit by default), and `dx12_smoke.exe <substring>` runs only matching cases so a single point can be retested.
+
+## Real DX12 application run (2026-12-20)
+
+Besides the self-written probes, this round ran a **third-party, real DX12 application** on the backend for the first
+time: Radiance Benchmark (Gaming67, x86-64, ray marching + compute writing a UAV to the back buffer +
+`CreateSwapChainForHwnd` + an HDR option). Environment: Apple M4 + FineWine `wine-12.0-rc1`, with `d3d12.dll`,
+`dxgi.dll`, `winemetal.dll` and `winemetal.so` next to the exe, using a test prefix.
+
+![Real application: a frame of Radiance Benchmark rendered by this backend (ray marching, coloured lights, dynamic debris, ground shadows)](docs/images/realapp_radiance.png)
+
+The frame is complete: a coloured brick wall, bloom from three point lights, a grid floor with shadows, debris
+knocked off the wall, a white paddle at the bottom, and `FPS: 1 | HDR: ON` in the title bar. At debug level the log
+contains only the archive hit and `shader cache: first hit (...), translation skipped` — **not a single warn/err** —
+so every DX12 surface this program touches (device / queue / command list / root signature / descriptor heap / PSO /
+compute pipeline / UAV / swapchain present / fence) is inside the implemented range.
+
+The same exe **without our DLLs** (Wine's own vkd3d + MoltenVK) fails outright:
+
+```
+Fatal error
+CreateDevice fallback (hr=0x80070057)
+```
+
+A white window and not one frame. In other words this program **cannot even create a device** on the current Wine
+vkd3d, and only this backend runs it — the hardest available control for "it runs".
+
+Frame rate (same program, same machine; trend only):
+
+| Internal resolution | FPS | Score |
+|---|---|---|
+| 854×480 | ~1.5 | 2800 |
+| 1920×928 | ~0.4 | 1000 |
+
+The pixel count differs by 4.35× and the frame rate by 3.75× — **essentially linear** — so the bottleneck is the GPU
+load of the ray marcher itself, not a fixed per-frame cost (a fixed cost would make both resolutions run at similar
+frame rates). The low absolute numbers are the normal magnitude for a benchmark that takes hundreds of steps per
+pixel, but they also mean the compute path deserves its own throughput calibration (see the roadmap).
+
+One thing learned from a real application and already fixed:
+
+- **The log is a buffered file stream, so a real application that is killed or crashes loses all of it.** While
+  running Radiance the log file stayed at 0 bytes, because `Logger::emitMsg` only wrote with `<<` and never flushed,
+  and real applications rarely exit gracefully. It now calls `m_fileStream.flush()` per line, so the trace before a
+  crash survives. The self-written probes never exposed this because they all `return 0` normally.
+
+Candidate entry points ruled out in the same round (recorded to save time later):
+
+- **RetroArch 1.22.2**: `retroarch.exe` has a fixed `ImageBase` of `0x400000` and its PE has **no `.reloc` section**;
+  arm64ec Wine has to relocate it, so `failed to create main module ... status c0000018` (the log says
+  `Need to relocate module from 000000004000000, but there are no relocation records`). This is a Wine/PE-side
+  limitation unrelated to the backend; the exe never even reaches `main`.
+- **Godot 4.4** (previous round): it reaches this backend, but requires `CreateSwapChainForComposition` (DComp
+  composition swap chain) plus 16-bit / SM 6.2, two separate pieces of work, so it is not used as a regression entry
+  point for now.
+
+## The hard boundary found on M4
+
+ObjC probe results on this machine (Apple M4):
+
+| Capability | Result |
+|---|---|
+| `MTLCounterSamplingPointAtStageBoundary` | **YES** |
+| `MTLCounterSamplingPointAtDrawBoundary` | NO |
+| `MTLCounterSamplingPointAtDispatchBoundary` | NO |
+| `MTLCounterSamplingPointAtBlitBoundary` | NO |
+| `device.counterSets` | only `timestamp`, **no `statistic`** |
+
+The resulting design (details in `docs/D3D12_ROADMAP.md` §3.4.3):
+
+- timestamp queries can only land on **pass boundaries**, so every timestamp query ends the current pass, paying for
+  pass splitting and state re-emission;
+- render pass boundary indices are **per stage** (`startOfVertexSampleIndex` / `endOfFragmentSampleIndex`), while
+  compute/blit use encoder-level indices;
+- `PIPELINE_STATISTICS` is **necessarily 0** on Apple Silicon; the full GPU parsing chain is kept but no real value
+  can be obtained.
+
+## Implemented scope (relative to upstream `ca4f7fb`)
+
+| Area | Content |
+|---|---|
+| Interface surface | `ID3D12Device` through Device10, `ID3D12GraphicsCommandList` through CL7 |
+| Feature queries | 38 `CheckFeatureSupport` capability items (upstream had 18); format queries go through the real Metal format table |
+| Creation entry points | `CreateCommandList1`, `CreateCommittedResource1/2/3`, `CreateHeap1`, `CreateReservedResource(1)`, `CreatePlacedResource2`, lifetime tracker, shader cache session |
+| Capability flags | `OPTIONS1.WaveOps = TRUE` (airconv already supports SM6.0 wave ops), `ResourceBindingTier = TIER_3` |
+| Feature negotiation | reports up to `D3D_FEATURE_LEVEL_12_0` (previously 11_1, which makes any DX12 game bail out during negotiation); `TiledResourcesTier = 1` and `ConservativeRasterizationTier = 1` are **declared** to satisfy the 12_0 specification, see below for the implementation |
+| Command surface | render passes (incl. `ENDING_ACCESS_TYPE_DISCARD` → Metal `dontCare` store action), real `ExecuteBundle` concatenation, coarse enhanced barriers, `ResolveSubresourceRegion` region copies, `WriteBufferImmediate`, `AtomicCopyBufferUINT*` |
+| Queries and debug | real timestamp implementation (boundary sampling + `resolveCounters`), pipeline statistics parsing chain, PIX debug markers end to end |
+| Synchronisation | multi-fence waits `SetEventOnMultipleFenceCompletion` (one temporary event per fence + a bridge thread, ALL/ANY) |
+| New APIs | shared handles (in-process fast path + real cross-process via KMT/bootstrap), PSO caching (in-memory library + `MTLBinaryArchive` disk archive + shader translation cache + library blob with an environment fingerprint) |
+| Build | arm64ec cross build reliably produces `d3d12.dll` |
+
+## How to self-test
+
+Two windowless programs, both in the arm64ec build output (`build/tests/d3d12/`):
+
+- `dx12_smoke.exe` — 11 API-level cases (device interfaces, feature queries, resources, clear and readback, triangle,
+  timestamps, bundles, PSO library, shared handles, sharing by name, barriers). Exit code = number of failures.
+- `dx12_render.exe` — prints the capability negotiation result first (feature level / shader model / tiers / MSAA /
+  UMA), then draws a lit sphere with a gridded ground (Blinn-Phong specular, ambient term, depth buffer, distance
+  fog); after readback it checks coverage, highlight presence, light direction, and that overall brightness is
+  neither black nor blown out, and writes `dx12_render.ppm` (gamma corrected, directly viewable). Exit code is the
+  failure count as well.
+
+```
+wine dx12_render.exe
+wine dx12_smoke.exe timestamp      # only run cases whose name contains "timestamp"
+```
+
+The first check in `dx12_render` is `D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, ...)`: if that already fails
+on a build, feature negotiation is not in place yet and no title will ever reach rendering.
+
+## Shader translation cache (2026-12-20)
+
+Creating a PSO splits into two halves: translating DXBC/DXIL to metallib (airconv, pure CPU) and Metal's own pipeline
+compilation. `MTLBinaryArchive` only covers the second half, because it starts working at `newRenderPipelineState`;
+the first half used to be redone on every launch, and a title with thousands of PSOs spent tens of seconds spinning
+when entering a level.
+
+Translation results are now persisted by content:
+
+| Item | Description |
+|---|---|
+| Location | `%LOCALAPPDATA%\dxmt\shader-cache\<sha1>.metallib`; `DXMT_D3D12_SHADER_CACHE` changes the directory, `=0` disables it |
+| Key | stage tag + every shader bytecode participating in the translation + the whole parameter chain (root signature blob, vertex layout, pixel formats, sample mask, `max_potential_tess_factor`, `strip_topology`, …) |
+| Hit | `newLibrary(cached_bytes)` directly, skipping airconv; the Metal side still goes through the archive |
+| Invalidation | the header carries a format version and a CRC32; truncated or foreign entries are dropped at load and recompiled; cache bytes that a Metal toolchain upgrade can no longer load also fall back to recompilation |
+| Write | `.tmp` first, then `MoveFileEx` to replace, so a killed process never leaves half an entry |
+
+The parameter-chain key is expanded field by field (`ShaderCacheKey::chain`) rather than hashing a whole struct, so
+padding inside a struct cannot produce two entries for the same shader. Switches like `strip_topology` that turn one
+shader into two variants are part of the chain, so the two variants each get an entry.
+
+`ID3D12PipelineState::GetCachedBlob` changed from `E_FAIL` to returning this backend's content key (`MPSO` magic +
+version + 40-byte sha1). It is not a "serialised pipeline" — this backend has no per-PSO state to serialise — but the
+path where an engine stores the blob and passes it back through `CachedPSO` now works, instead of `E_FAIL` making the
+engine disable its whole PSO cache. Blobs written by other drivers are recognised and ignored, and the state is
+rebuilt from the description.
+
+`MTLBinaryArchive` also moved from "requires `DXMT_D3D12_PSO_CACHE`" to on by default, at
+`d3d12-pso-archive.bin` in the same directory; `DXMT_D3D12_PSO_CACHE=0` disables it and any other value changes the
+path.
+
+Division of labour: the translation cache makes **the first launch on a new machine** fast, the archive makes **the
+second launch on the same machine** fast.
+
+### Two pitfalls of the PSO archive (fixed 2026-12-20, verified on real hardware)
+
+**Pitfall one: the archive never hit the disk.** With it enabled by default, the log only ever showed
+`created a new archive for C:\users\...\d3d12-pso-archive.bin`, but the file never appeared; opening it reported
+`Invalid URL`. The root cause was the path: Metal was given the Win32 form `C:\...`, while winemetal's path
+resolution only accepts Unix absolute paths starting with `/` and treats everything else as a "relative name" under
+`_CS_DARWIN_USER_CACHE_DIR` — so the archive went into a directory literally named
+`<cache dir>/C:\users\caishengming\AppData\Local\dxmt\` with backslashes in it, and the path you checked was always
+empty. The fix is `env::getUnixPath()` (via `wine_get_unix_file_name`) to convert to a Unix path before handing it to
+Metal; when no Unix path is available it falls back to a bare file name and lets Metal place it in its own cache
+directory.
+
+**Pitfall two: writing `.tmp` + `MoveFileEx` yourself crashes the driver.** To survive "killed process leaves half an
+archive", the first approach serialised to `<target>.N.tmp` and then renamed atomically. Measured: the second flush
+already failed, Metal reported `文件 "d3d12-pso-archive.bin.1.tmp" 不存在` (it moves `.1.tmp` onto `.0.tmp` itself),
+and the process then exited with `Unhandled exception 0x80000005`. Conclusion: `MTLBinaryArchive serializeToURL` does
+its own file shuffling around the target URL, and wrapping another temporary name around it competes for the same
+files. It now serialises straight to the target path: half an archive is harmless, because Metal rejects it on open
+and we rebuild one.
+
+**Observation switch**: `DXMT_D3D12_PSO_CACHE_FLUSH=<n>` lowers the write threshold from the default 64, so the write
+can be observed in a self-test that only builds two or three PSOs.
+
+Measured on real hardware (`dx12_render.exe`, M4, threshold 1):
+
+| Run | Log | Disk |
+|---|---|---|
+| first | `created a new archive` → `wrote 1 pipelines` → `wrote 2 pipelines` | `d3d12-pso-archive.bin` created, 38,128 B |
+| second | `opened existing archive` | same file reused, no growth |
+
+Both runs ended with `RENDER TEST PASSED (0 failed checks)`. The first run also no longer falsely reports "was
+rejected" — it now checks whether the file exists first and only WARNs when the file is there but cannot be opened
+(the GPU or OS changed).
+
+## Still stubs, explicitly unsupported
+
+DXR (`CreateStateObject` / `AddToStateObject` / `DispatchRays`), mesh shaders (`DispatchMesh`), `SetPredication`,
+meta commands, protected resource sessions, `OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`.
+
+Tiled resources are **emulated**, not really supported: `CreateReservedResource` allocates a committed resource
+directly, so every tile is resident from the start; `UpdateTileMappings` / `CopyTileMappings` accept calls but record
+nothing; `CopyTiles` is dropped (the tile pool save/restore path reads back stale content); `GetResourceTiling`
+derives a self-consistent 64 KB geometry from the format (ensuring `tile count × 64 KB` covers the whole resource) so
+application-computed pool sizes are not too small. The core value — saving VRAM — is absent; the goal is only that
+the tier 1 call chain neither crashes nor returns errors.
+
+Conservative rasterization is likewise declared: requesting `ON` in a PSO does not fail, but Metal has no matching
+capability and it runs as ordinary rasterization, so polygon edges may miss sub-pixel slivers.
+
+Limits of sharing and PSO caching:
+
+- textures go through D3DKMT + bootstrap + mach port (the same chain as d3d11) and 1D/2D/3D can all be imported;
+- buffers have no corresponding Metal shared handle, so both sides map the same named section and hand it to
+  `newBufferWithBytesNoCopy`, which means they can only be opened by name;
+- opening by name (`OpenSharedHandleByName`) relies on export records: `CreateSharedHandle` with a name writes the
+  descriptor and export name into a temporary directory, and another process can read them and rebuild the resource,
+  bypassing the `OBJECT_ATTRIBUTES` lookup that Wine does not export;
+- anonymous shared handles are still only valid inside this process (cross-process needs a KMT global handle, and
+  buffers have none);
+- the PSO disk cache depends on `MTLBinaryArchive` and only hits on **the same GPU + the same OS build**, otherwise it
+  falls back to compilation — which corresponds exactly to D3D12's `D3D12_ERROR_ADAPTER_NOT_FOUND` /
+  `D3D12_ERROR_DRIVER_VERSION_MISMATCH`.
+
+## How to build
+
+`enable_d3d12` defaults to `false` upstream and this branch did not change that default:
+
+```bash
+meson setup build \
+  --cross-file build-arm64ec.txt \
+  -Denable_d3d12=true \
+  -Dnative_llvm_path="$(brew --prefix llvm)" \
+  -Dwine_install_path="$PWD/toolchains/wine" \
+  --buildtype debugoptimized
+meson compile -C build
+```
+
+Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers/import libraries) are in
+`.github/workflows/local-d3d12-build.yml`; the machine also needs the Metal toolchain shipped with Xcode beta
+(`xcrun --find metal` must resolve).
+
+## Progress log
+
+| Date | Content |
+|---|---|
+| 2026-12-19 | Feature negotiation raised to `FL_12_0`: the feature level ceiling moved from 11_1 to 12_0, and `TiledResourcesTier` / `ConservativeRasterizationTier` report 1 (required by the 12_0 spec); `CreateReservedResource(1/2)` now allocates committed resources, tile-mapping calls accept and do nothing, `GetResourceTiling` derives 64 KB geometry from the format; added `tests/d3d12/dx12_render_test.cpp` (capability probe + sphere/ground/Blinn-Phong lighting/depth test/PPM output) |
+| 2026-12-19 | Null descriptors completed: the device allocates a zero buffer + a zero descriptor block (1024 entries, each pointer aimed at the zero buffer); empty descriptor tables / root CBV·SRV·UAV with VA 0 / `Create*View(nullptr)` are all redirected there, using the zero-buffer VA for buffer dimensions and resource id 0 for texture dimensions, so out-of-range Metal reads return 0 |
+| 2026-12-19 | P0/P1 surface reviewed and completed: legacy `ResourceBarrier` changed from "ignored entirely" to deferred pass splitting (transition/aliasing/UAV all covered, with fences at encoder boundaries providing visibility), the enhanced `Barrier` splits passes the same way; fixed 12 out-of-range root parameter slot checks (`>` → `>=`); confirmed all 8 Set\*Root\* are implemented, descriptor heaps use GPU-resident buffers + VA (no argument buffer needed), one MTLCommandQueue per queue, and ExecuteIndirect already has a GPU resolver |
+| 2026-12-19 | B gaps filled: shared buffers (named section + `newBufferWithBytesNoCopy`, both sides mapping the same physical memory), opening by name across processes (export records replace NT object lookup), 1D/3D texture import; smoke gained a `shared_by_name` case |
+| 2026-12-19 | Plans A/B landed in the backend: device-level `MTLBinaryArchive` PSO cache (`DXMT_D3D12_PSO_CACHE`, wired into all four PSO creation sites, flushed every 64 entries); `ID3D12PipelineLibrary` blob v2 (environment fingerprint + FNV check + name table + archive bytes, returning the canonical error codes across GPU/OS); cross-process sharing (`D3DKMTCreateDevice` + shared allocation + `WMTBootstrapRegister` + `D3DKMTShareObjects` / `OpenResource2` + `Texture::import`), with `CreateSharedHandle` / `OpenSharedHandle` on two tracks |
+| 2026-12-19 | Runtime smoke test landed (`tests/d3d12/dx12_smoke.cpp`, 10 windowless cases, PASS/FAIL/SKIP, exit code = failures); research notes recorded in `docs/RESEARCH-NOTES.md` (MoltenVK / vkd3d-proton / DXVK / the in-house d3d11: five-way comparison) |
+| 2026-12-19 | Counter sampling now branches on capability (Apple uses pass boundaries with forced pass splitting, render uses per-stage indices); shared handles and the in-memory PSO library; `BeginRenderPass` DISCARD becomes Metal `dontCare`; multi-fence waits truly implemented |
+| 2026-12-19 | Timestamp and pipeline-statistics queries truly implemented, `ExecuteBundle` really concatenates, coarse enhanced barriers, PIX debug markers end to end |
+| 2026-12-19 | Interface surface through Device10 / CL7, 38 capability queries, creation entry points completed, format queries using the real Metal format table, arm64ec CI produces artifacts |
+| 2026-12-20 | First local run: the render test passes (matrix convention + 256-byte CB stride), `SV_IsFrontFace` assertion fixed, winding / back-face culling probe (4 new assertions), and the "root descriptor table offset is broken" report falsified |
+| 2026-12-20 | Shader translation cache (`%LOCALAPPDATA%\dxmt\shader-cache`, key covers the whole parameter chain, CRC32 + version check, atomic write); `GetCachedBlob` returns the content key and the `CachedPSO` replay path works; `MTLBinaryArchive` switched to on by default |
+| 2026-12-20 | Textures/samplers working (12 assertions), new `dx12_caps2`: BC1/3/4/5 decode + BC2/6H/7 byte round trip, MRT, depth test, sRGB render target (60 assertions green); fixed BC footprint, copy offset and subresource block alignment |
+| 2026-12-20 | Flaky zero timestamps localised to "empty encoder boundary sampling": blit 3/8, compute 3/8, no pass 0/8 (8 single runs each), so the carrier type is not the variable; added `DXMT_D3D12_COUNTER_CARRIER` and the `dx12_smoke <substring>` filter |
+| 2026-12-20 | PSO archive fixed on disk: Win32 paths converted to Unix before Metal (they used to write into a `<cache>/C:\...` directory, so the archive never landed); removed the self-managed `.tmp` + rename (it collided with Metal's internal file shuffling and crashed the driver) in favour of writing the target path directly with retries; added `DXMT_D3D12_PSO_CACHE_FLUSH`. Measured: first run writes 38,128 B, second run `opened existing archive`, render test 0 failures |
+| 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
+
+## Conclusion
+
+This is a D3D12 capability extension experiment that has been **debugged on exactly one M4 and only built/verified
+there**. It can show "which D3D12 capabilities are reachable on the DXMT side, and at what cost"; it cannot be used
+to claim "some game runs".
+
+---
+
+# DXMT
+
+A Metal-based translation layer for Direct3D 11 and 10 which allows running 3D applications on macOS using Wine.
+
+For the current status of the project, please refer to the [project wiki](https://github.com/3Shain/dxmt/wiki).
+
+The most recent development builds can be found [here](https://github.com/3Shain/dxmt/actions).
+
+## Build
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md)

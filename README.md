@@ -1,5 +1,7 @@
 # 本 Fork 的定位：D3D12 拓展，仅在 Apple M4 上调试，未做游戏实测
 
+English version: [README.en.md](README.en.md)
+
 本仓库是 [3Shain/dxmt](https://github.com/3Shain/dxmt) 的个人 fork，工作分支基于上游 main `ca4f7fb`。
 它只做一件事：把树内本来处于实验状态的 D3D12 后端往前推，尽量接近 D3DMetal 的能力面。
 

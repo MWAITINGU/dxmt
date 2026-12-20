@@ -418,7 +418,10 @@ public:
       return E_INVALIDARG;
 
     if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (Format.BlockSize - 1))
+      /* Boxes on a block-compressed texture must land on 4x4 block boundaries;
+         the block itself is 8 or 16 bytes wide, so the alignment is on the
+         pixel coordinate, not on the byte size. */
+      if ((box.left | box.right | box.top | box.bottom) & 3)
         return E_INVALIDARG;
     }
 
@@ -455,7 +458,10 @@ public:
       return E_INVALIDARG;
 
     if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (Format.BlockSize - 1))
+      /* Boxes on a block-compressed texture must land on 4x4 block boundaries;
+         the block itself is 8 or 16 bytes wide, so the alignment is on the
+         pixel coordinate, not on the byte size. */
+      if ((box.left | box.right | box.top | box.bottom) & 3)
         return E_INVALIDARG;
     }
 

@@ -1792,8 +1792,13 @@ public:
         if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && pDesc->Height != 1)
           break;
 
-        if (FormatDesc.Flag & MTL_DXGI_FORMAT_BC)
+        /* A BC "texel" is a 4x4 block: the row is counted in blocks and each
+           block is 8 or 16 bytes, which MTL_DXGI_FORMAT_DESC carries separately
+           from BytesPerTexel (zero for BC, since there is no single texel). */
+        if (FormatDesc.Flag & MTL_DXGI_FORMAT_BC) {
           BlockWidth = 4;
+          FormatDesc.BytesPerTexel = FormatDesc.BlockSize;
+        }
 
         if (FormatDesc.PlanarCount > 1) {
           assert(FormatDesc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER));

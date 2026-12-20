@@ -19,7 +19,8 @@
    **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
    1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
-   `dx12_render` 的十二项画面/绕序/纹理断言全部通过。
+   `dx12_render` 的十二项画面/绕序/纹理断言全部通过，
+   `dx12_caps2`（压缩纹理 / 多渲染目标 / 深度 / sRGB）五十二项断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
@@ -111,6 +112,61 @@
 6. **测试侧**：`line` 是编译器关键字。另外第一次给地面叠 `SV_IsFrontFace` 双面光照时地面整块变暗，
    原因是测试几何本身：地面四边形按默认绕序算出来是**背面**（`front == false` → 法线取反 → 只吃环境光）。
    把四边形绕序改成顺时针正面后画面恢复。这条不是后端缺陷，但它顺带解释了上一轮"地面变暗"的现象。
+
+### `dx12_caps2.exe`：延迟渲染之前必须验的那几件事
+
+第二个探针只问一个问题：一个 G-Buffer 渲染器依赖的路径，后端到底做对了没有。五十二项断言全绿：
+
+```
+-- second capability probe --------------------------------------
+  ok  a zero-binding full screen draw reaches the target (255,0,255)
+  ok  target 0 holds the solid colour (255,0,0)
+  ok  target 1 holds the interpolated uv (128,127,0)
+  ok  an sRGB target encodes 0.5 linear as 188 (want 188)
+  ok  the nearer quad wins the depth test (255,0,0)
+  ok  the farther quad survives outside the near one (0,0,255)
+  ok  BC1 decodes red|blue (255,0,0)|(0,0,255)
+  ok  BC3 decodes red|blue (255,0,0)|(0,0,255)
+  ok  BC4 decodes 200|60 (200)|(60)
+  ok  BC5 decodes (r,g) as (200,60,0,255)|(60,200,0,255)
+  ok  the BC1 blocks survive a texture round trip unchanged
+  ok  the BC7 blocks survive a texture round trip unchanged
+  （其余为各资源的创建与足迹自检）
+```
+
+它分别钉住：
+
+- **压缩纹理（BC1/BC3/BC4/BC5）**：8×8 纹理按 `GetCopyableFootprints` 返回的布局装进 upload buffer，
+  `CopyTextureRegion` 进 default 堆，用 POINT 采样画到屏幕四象限，逐个比对解码后的颜色。
+  BC7 只验**字节级往返**（上传→纹理→回读，逐块 memcmp 一致）：块怎么解是 Metal 的事，
+  块怎么搬是后端的事，两件事分开验才不会被"解码正确但搬运错误"混淆。
+  BC4/BC5 用**等端点**编码（`r0 == r1`），这样任何 index 都解到同一个值，断言不依赖硬件的插值规则。
+- **多渲染目标**：一个 PSO 两个 RT，`SV_Target0` 写纯色、`SV_Target1` 写插值 uv。两张图内容不同，
+  所以"只往 RT0 写了"这种情况会被抓到（RT1 中心必须是 128,127,0 而不是 0）。
+- **深度**：`D32_FLOAT` + `DepthEnable/DEPTH_WRITE_MASK_ALL/LESS`，先画远的蓝 quad 再画近的红 quad。
+  中心必须是红（近的赢），近 quad 之外的角落必须是蓝（远的还在）。
+- **sRGB 渲染目标**：`R8G8B8A8_UNORM_SRGB` 上写 0.5 线性，读回必须约 188——写侧由硬件编码，
+  如果后端把 sRGB 当成 UNORM 建纹理，这里会读到 128。
+
+这一轮修掉的后端缺陷（都在 BC 路径上，压缩纹理此前**完全不可用**）：
+
+1. **`GetCopyableFootprints` 对 BC 格式直接放弃**：`MTL_DXGI_FORMAT_DESC.BytesPerTexel` 对 BC 是 0
+   （一个块没有"单个纹素"），足迹计算读到 0 就 `ERR` 并返回 total = 0，应用拿不到布局，
+   于是任何 BC 纹理都上传不了。改为对 BC 用 `BlockSize`（8 或 16 字节）参与行字节数计算。
+2. **`CopyTextureRegion` 的 BC 偏移恒为 0**：buffer→texture 与 texture→buffer 两条路径都用
+   `(x / 4) * BytesPerTexel` 算块偏移，同样因 `BytesPerTexel == 0` 而丢掉横向偏移，
+   只有整行对齐的拷贝才"碰巧"对。改为 BC 走 `BlockSize`。
+3. **`WriteToSubresource` / `ReadFromSubresource` 的块对齐判据错误**：判的是
+   `box & (BlockSize - 1)`，也就是把 8 或 16 **字节的块宽**当成了**像素对齐要求**，
+   于是 `x = 4` 这种合法块边界会被拒。改为按 4 像素对齐判。
+
+顺带记两条测试侧踩到的坑，避免下次再花时间：
+
+- **`D3D12_GRAPHICS_PIPELINE_STATE_DESC.SampleMask` 零初始化会把所有采样位掩掉**：`Clear*View` 照常生效，
+  但所有 draw 一个像素都不写，看起来像是"后端不渲染"。本探针第一次跑出全黑就是这个原因，
+  加一个"零绑定全屏三角形"对照用例才把它和真实缺陷分开。
+- **BC 纹理必须在采样它的 draw **之前**完成上传**；先记 draw、后记 `CopyTextureRegion` 时，
+  纹理仍是 `COPY_DEST`，采样读到的是空纹理，症状与"BC 完全没实现"一样。
 
 ## 已澄清的"疑似缺陷"（实验证伪，勿再据此改代码）
 
@@ -254,6 +310,7 @@ meson compile -C build
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
 | 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |
 | 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
+| 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC7 字节往返、MRT、深度测试、sRGB 渲染目标（52 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
 
 ## 结论
 

@@ -1256,6 +1256,10 @@ public:
         }
 
         auto block_width = src_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+        /* Offset arithmetic steps by whole blocks for BC: BytesPerTexel is zero
+           there, the block is BlockSize bytes wide. */
+        auto src_elem_size =
+            (src_format.Flag & MTL_DXGI_FORMAT_BC) ? src_format.BlockSize : src_format.BytesPerTexel;
         auto src_depth_pitch = dst->textureType() == WMTTextureType3D
                                    ? (pSrc->PlacedFootprint.Footprint.Height / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch
                                    : 0;
@@ -1263,7 +1267,7 @@ public:
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
         cmd_cp.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
         cmd_cp.src = src->current()->buffer();
-        cmd_cp.src_offset = pSrc->PlacedFootprint.Offset + (src_box.left / block_width) * src_format.BytesPerTexel +
+        cmd_cp.src_offset = pSrc->PlacedFootprint.Offset + (src_box.left / block_width) * src_elem_size +
                             (src_box.top / block_width) * pSrc->PlacedFootprint.Footprint.RowPitch + src_box.front * src_depth_pitch;
         cmd_cp.bytes_per_row = pSrc->PlacedFootprint.Footprint.RowPitch;
         cmd_cp.bytes_per_image = src_depth_pitch;
@@ -1372,6 +1376,8 @@ public:
         auto src_planar_count = src_format.PlanarCount;
 
         auto block_width = dst_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+        auto dst_elem_size =
+            (dst_format.Flag & MTL_DXGI_FORMAT_BC) ? dst_format.BlockSize : dst_format.BytesPerTexel;
         auto dst_depth_pitch = src->textureType() == WMTTextureType3D
                                    ? (pDst->PlacedFootprint.Footprint.Height / block_width) * pDst->PlacedFootprint.Footprint.RowPitch
                                    : 0;
@@ -1384,7 +1390,7 @@ public:
         cmd_cp.origin = {src_box.left, src_box.top, src_box.front};
         cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
         cmd_cp.dst = dst->current()->buffer();
-        cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * dst_format.BytesPerTexel +
+        cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * dst_elem_size +
                         (DstY / block_width) * pDst->PlacedFootprint.Footprint.RowPitch + DstZ * dst_depth_pitch;
         cmd_cp.bytes_per_row = pDst->PlacedFootprint.Footprint.RowPitch;
         cmd_cp.bytes_per_image = dst_depth_pitch;

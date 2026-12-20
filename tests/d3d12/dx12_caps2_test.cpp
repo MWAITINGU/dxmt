@@ -511,44 +511,59 @@ main() {
     }
   }
 
-  /* A BC7 texture is used for a byte exact round trip: decoding it is Metal's
-     business, but moving the blocks through CopyTextureRegion is ours. */
-  ID3D12Resource *bc7 = nullptr, *bc7_upload = nullptr, *bc7_readback = nullptr;
-  UINT bc7_pitch = 0, bc7_rows = 0;
-  UINT64 bc7_row_size = 0, bc7_total = 0;
-  std::vector<unsigned char> bc7_blocks(2 * 2 * 16);
+  /* BC2, BC6H and BC7 all live in 16 byte blocks: they are exercised through a
+     byte exact round trip instead of a decode check. Decoding a block is Metal's
+     job, moving it is the backend's, and this keeps the two apart. */
+  struct BlockTex {
+    const char *name;
+    DXGI_FORMAT format;
+    ID3D12Resource *texture = nullptr, *upload = nullptr, *readback = nullptr;
+    UINT pitch = 0, rows = 0;
+    UINT64 row_size = 0, total = 0;
+    std::vector<unsigned char> blocks;
+  } rt16[3];
   {
-    for (size_t i = 0; i < bc7_blocks.size(); i++)
-      bc7_blocks[i] = (unsigned char)(0x40 + i * 7); /* any bytes, only the transport matters */
+    rt16[0].name = "BC2";
+    rt16[0].format = DXGI_FORMAT_BC2_UNORM;
+    rt16[1].name = "BC6H";
+    rt16[1].format = DXGI_FORMAT_BC6H_UF16;
+    rt16[2].name = "BC7";
+    rt16[2].format = DXGI_FORMAT_BC7_UNORM;
 
-    auto desc = Tex2DDesc(8, 8, DXGI_FORMAT_BC7_UNORM, D3D12_RESOURCE_FLAG_NONE);
-    hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &desc,
-                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&bc7));
-    CHECK(SUCCEEDED(hr), "create BC7 texture hr=0x%08lx", (unsigned long)hr);
+    for (auto &t : rt16) {
+      t.blocks.resize(2 * 2 * 16);
+      for (size_t i = 0; i < t.blocks.size(); i++)
+        t.blocks[i] = (unsigned char)(0x11 + i * 7); /* any bytes, only the transport matters */
 
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
-    dev->GetCopyableFootprints(&desc, 0, 1, 0, &layout, &bc7_rows, &bc7_row_size, &bc7_total);
-    bc7_pitch = layout.Footprint.RowPitch;
-    CHECK(bc7_row_size == 32 && bc7_rows == 2 && bc7_pitch >= 32,
-          "BC7 footprint: row %llu bytes (want 32), %u rows, pitch %u", (unsigned long long)bc7_row_size, bc7_rows,
-          bc7_pitch);
+      auto desc = Tex2DDesc(8, 8, t.format, D3D12_RESOURCE_FLAG_NONE);
+      hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &desc,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&t.texture));
+      CHECK(SUCCEEDED(hr), "create %s texture hr=0x%08lx", t.name, (unsigned long)hr);
 
-    if (bc7 && bc7_row_size == 32) {
-      auto ud = BufferDesc(bc7_total);
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
+      dev->GetCopyableFootprints(&desc, 0, 1, 0, &layout, &t.rows, &t.row_size, &t.total);
+      t.pitch = layout.Footprint.RowPitch;
+      CHECK(t.row_size == 32 && t.rows == 2 && t.pitch >= 32,
+            "%s footprint: row %llu bytes (want 32), %u rows, pitch %u", t.name, (unsigned long long)t.row_size,
+            t.rows, t.pitch);
+      if (!t.texture || t.row_size != 32)
+        continue;
+
+      auto ud = BufferDesc(t.total);
       hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE, &ud,
-                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bc7_upload));
-      auto rd = BufferDesc(bc7_total);
+                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&t.upload));
+      auto rd = BufferDesc(t.total);
       hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_READBACK), D3D12_HEAP_FLAG_NONE, &rd,
-                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&bc7_readback));
-      CHECK(bc7_upload && bc7_readback, "create BC7 upload/readback buffers");
-      if (bc7_upload) {
+                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&t.readback));
+      CHECK(t.upload && t.readback, "create %s upload/readback buffers", t.name);
+      if (t.upload) {
         void *p = nullptr;
-        bc7_upload->Map(0, nullptr, &p);
+        t.upload->Map(0, nullptr, &p);
         if (p) {
           for (UINT row = 0; row < 2; row++)
-            memcpy((unsigned char *)p + row * bc7_pitch, bc7_blocks.data() + row * 32, 32);
+            memcpy((unsigned char *)p + row * t.pitch, t.blocks.data() + row * 32, 32);
         }
-        bc7_upload->Unmap(0, nullptr);
+        t.upload->Unmap(0, nullptr);
       }
     }
   }
@@ -680,7 +695,6 @@ main() {
     h.ptr += (SIZE_T)(NUM_CB + i) * cbv_stride;
     list->SetGraphicsRootDescriptorTable(1, h);
   };
-  auto to_copy_dest = [&](ID3D12Resource *res) { Transition(list, res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE); };
   auto copy_rt_to_readback = [&](ID3D12Resource *res, ID3D12Resource *dst, DXGI_FORMAT format) {
     Transition(list, res, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION d = {};
@@ -728,18 +742,20 @@ main() {
     Transition(list, t.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   }
 
-  if (bc7 && bc7_upload) {
+  for (auto &t : rt16) {
+    if (!t.texture || !t.upload)
+      continue;
     D3D12_TEXTURE_COPY_LOCATION dst = {};
-    dst.pResource = bc7;
+    dst.pResource = t.texture;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION src = {};
-    src.pResource = bc7_upload;
+    src.pResource = t.upload;
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_BC7_UNORM;
+    src.PlacedFootprint.Footprint.Format = t.format;
     src.PlacedFootprint.Footprint.Width = 8;
     src.PlacedFootprint.Footprint.Height = 8;
     src.PlacedFootprint.Footprint.Depth = 1;
-    src.PlacedFootprint.Footprint.RowPitch = bc7_pitch;
+    src.PlacedFootprint.Footprint.RowPitch = t.pitch;
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   }
 
@@ -830,18 +846,20 @@ main() {
     tex_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     list->CopyTextureRegion(&back, 0, 0, 0, &tex_src, nullptr);
   }
-  if (bc7 && bc7_readback) {
-    Transition(list, bc7, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  for (auto &t : rt16) {
+    if (!t.texture || !t.readback)
+      continue;
+    Transition(list, t.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION back = {};
-    back.pResource = bc7_readback;
+    back.pResource = t.readback;
     back.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    back.PlacedFootprint.Footprint.Format = DXGI_FORMAT_BC7_UNORM;
+    back.PlacedFootprint.Footprint.Format = t.format;
     back.PlacedFootprint.Footprint.Width = 8;
     back.PlacedFootprint.Footprint.Height = 8;
     back.PlacedFootprint.Footprint.Depth = 1;
-    back.PlacedFootprint.Footprint.RowPitch = bc7_pitch;
+    back.PlacedFootprint.Footprint.RowPitch = t.pitch;
     D3D12_TEXTURE_COPY_LOCATION tex_src = {};
-    tex_src.pResource = bc7;
+    tex_src.pResource = t.texture;
     tex_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     list->CopyTextureRegion(&back, 0, 0, 0, &tex_src, nullptr);
   }
@@ -934,14 +952,16 @@ main() {
       bc1_readback->Unmap(0, nullptr);
     }
   }
-  if (bc7_readback) {
+  for (auto &t : rt16) {
+    if (!t.readback)
+      continue;
     void *p = nullptr;
-    if (SUCCEEDED(bc7_readback->Map(0, nullptr, &p)) && p) {
+    if (SUCCEEDED(t.readback->Map(0, nullptr, &p)) && p) {
       bool same = true;
       for (UINT row = 0; row < 2 && same; row++)
-        same = memcmp((unsigned char *)p + row * bc7_pitch, bc7_blocks.data() + row * 32, 32) == 0;
-      CHECK(same, "the BC7 blocks survive a texture round trip unchanged");
-      bc7_readback->Unmap(0, nullptr);
+        same = memcmp((unsigned char *)p + row * t.pitch, t.blocks.data() + row * 32, 32) == 0;
+      CHECK(same, "the %s blocks survive a texture round trip unchanged", t.name);
+      t.readback->Unmap(0, nullptr);
     }
   }
 

@@ -20,7 +20,7 @@
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
    1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
    `dx12_render` 的十二项画面/绕序/纹理断言全部通过，
-   `dx12_caps2`（压缩纹理 / 多渲染目标 / 深度 / sRGB）五十二项断言全部通过。
+   `dx12_caps2`（压缩纹理 / 多渲染目标 / 深度 / sRGB）六十项断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
@@ -115,7 +115,7 @@
 
 ### `dx12_caps2.exe`：延迟渲染之前必须验的那几件事
 
-第二个探针只问一个问题：一个 G-Buffer 渲染器依赖的路径，后端到底做对了没有。五十二项断言全绿：
+第二个探针只问一个问题：一个 G-Buffer 渲染器依赖的路径，后端到底做对了没有。六十项断言全绿：
 
 ```
 -- second capability probe --------------------------------------
@@ -130,6 +130,8 @@
   ok  BC4 decodes 200|60 (200)|(60)
   ok  BC5 decodes (r,g) as (200,60,0,255)|(60,200,0,255)
   ok  the BC1 blocks survive a texture round trip unchanged
+  ok  the BC2 blocks survive a texture round trip unchanged
+  ok  the BC6H blocks survive a texture round trip unchanged
   ok  the BC7 blocks survive a texture round trip unchanged
   （其余为各资源的创建与足迹自检）
 ```
@@ -138,7 +140,7 @@
 
 - **压缩纹理（BC1/BC3/BC4/BC5）**：8×8 纹理按 `GetCopyableFootprints` 返回的布局装进 upload buffer，
   `CopyTextureRegion` 进 default 堆，用 POINT 采样画到屏幕四象限，逐个比对解码后的颜色。
-  BC7 只验**字节级往返**（上传→纹理→回读，逐块 memcmp 一致）：块怎么解是 Metal 的事，
+  BC2 / BC6H / BC7 只验**字节级往返**（上传→纹理→回读，逐块 memcmp 一致）：块怎么解是 Metal 的事，
   块怎么搬是后端的事，两件事分开验才不会被"解码正确但搬运错误"混淆。
   BC4/BC5 用**等端点**编码（`r0 == r1`），这样任何 index 都解到同一个值，断言不依赖硬件的插值规则。
 - **多渲染目标**：一个 PSO 两个 RT，`SV_Target0` 写纯色、`SV_Target1` 写插值 uv。两张图内容不同，
@@ -310,7 +312,7 @@ meson compile -C build
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
 | 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |
 | 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
-| 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC7 字节往返、MRT、深度测试、sRGB 渲染目标（52 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
+| 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC2/6H/7 字节往返、MRT、深度测试、sRGB 渲染目标（60 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
 
 ## 结论
 

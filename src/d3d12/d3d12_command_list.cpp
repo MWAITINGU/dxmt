@@ -1718,6 +1718,23 @@ public:
         auto dst = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
         SpliceCommandHead(dst->cmd_tail, src->cmd_head.next.ptr);
         spliced++;
+      } else if (pass.type == EncoderType::Clear) {
+        /**
+        A full-target clear is recorded as its own single-encoder pass, so a
+        bundle holding nothing but ClearRenderTargetView lands here. Re-issue it
+        on this list: the pass carries the whole description with it.
+        */
+        auto src = static_cast<ClearEncoderData *>(&pass);
+        auto dst = StartCommandListPass<ClearEncoderData>();
+        dst->color = src->color;
+        dst->attachment = src->attachment;
+        dst->clear_dsv = src->clear_dsv;
+        dst->array_length = src->array_length;
+        dst->width = src->width;
+        dst->height = src->height;
+        dst->depth_plane = src->depth_plane;
+        EndCommandListPass();
+        spliced++;
       } else if (pass.type == EncoderType::Blit) {
         // A blit pass inside a bundle would have to be replayed between draws;
         // the blit encoder is separate and cannot be interleaved here.

@@ -285,6 +285,9 @@ private:
       return E_INVALIDARG;
     }
 
+    /* The allocation must be a shareable Metal texture, otherwise it carries no
+     * mach port and there is nothing for the importing side to open. */
+    flags.set(TextureAllocationFlag::Shared);
     texture->rename(texture->allocate(flags));
     auto allocation = texture->current();
     const mach_port_t mach_port = allocation->machPort;

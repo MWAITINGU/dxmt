@@ -333,6 +333,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   std::map<uint64_t, BufferAllocation *> interval_map_;
 
   InternalCommandLibrary command_library;
+  Com<ID3D12Resource> counter_carrier_;
   FormatCapabilityInspector format_inspector_;
 
   /**
@@ -2639,6 +2640,33 @@ public:
   InternalCommandLibrary &
   GetLib() {
     return command_library;
+  }
+
+  MTLD3D12Resource *
+  GetCounterCarrier() override {
+    if (counter_carrier_)
+      return reinterpret_cast<MTLD3D12Resource *>(counter_carrier_.ptr());
+    D3D12_HEAP_PROPERTIES heap_props = {};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_props.CreationNodeMask = 1;
+    heap_props.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 1;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    HRESULT hr = CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, &desc,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&counter_carrier_)
+    );
+    if (FAILED(hr))
+      return nullptr;
+    return reinterpret_cast<MTLD3D12Resource *>(counter_carrier_.ptr());
   }
 
   WMT::ComputePipelineState

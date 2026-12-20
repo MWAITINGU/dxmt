@@ -1194,9 +1194,32 @@ public:
     if (list_current_encoder_type_ != EncoderType::Null)
       return true;
     const char *carrier = getenv("DXMT_D3D12_COUNTER_CARRIER");
-    const std::string_view mode = carrier ? carrier : "blit";
+    const std::string_view mode = carrier ? carrier : "render";
     if (mode == "none")
       return false;
+    if (mode == "render") {
+      /* A one-attachment render pass: the only encoder whose stage boundary this
+         hardware reports a counter sample for. The pass is 1x1, clears, and does
+         not store, so it costs nothing beyond the encoder itself. */
+      auto carrier_texture = device_->GetCounterCarrier();
+      if (!carrier_texture)
+        return false;
+      auto render = StartCommandListPass<RenderEncoderData>();
+      auto &color = render->colors[0];
+      color.attachment = carrier_texture->texture->view(carrier_texture->texture->fullView);
+      color.load_action = WMTLoadActionClear;
+      color.store_action = WMTStoreActionDontCare;
+      color.level = 0;
+      color.slice = 0;
+      color.depth_plane = 0;
+      color.clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
+      render->render_target_count = 1;
+      render->render_target_width = 1;
+      render->render_target_height = 1;
+      render->render_target_array_length = 1;
+      render->default_raster_sample_count = 1;
+      return true;
+    }
     if (mode == "compute")
       StartCommandListPass<ComputeEncoderData>();
     else

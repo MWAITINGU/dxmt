@@ -20,7 +20,7 @@ English version: [README.en.md](README.en.md)
    
    **仍然没有任何真实游戏在本分支上运行过**。仓内自带的三个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
-   1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
+   11/11 全通过（timestamp 偶发读到 0 的缺陷已在本轮修掉，见"已知缺陷"），
    `dx12_render` 的十二项画面/绕序/纹理断言全部通过，
    `dx12_caps2`（压缩纹理 / 多渲染目标 / 深度 / sRGB）六十项断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
@@ -44,7 +44,18 @@ English version: [README.en.md](README.en.md)
 | pipeline_library（含 PS 根签名链接） | 通过 |
 | bundle（含 Clear 重放、先设 RT 再录制） | 通过 |
 | shared_handle / shared_by_name（name 导出 + 进程内句柄表） | 通过 |
-| queries / timestamps | 偶发失败：独立时间戳采样读回 0（约 3 次里 1 次，通过时全绿 11/11） |
+| queries / timestamps | 通过（独立时间戳的偶发读 0 已修：改用 1×1 渲染 pass 承载，8/8 非 0） |
+
+`dx12_queues.exe`（引擎形态用例：COPY 队列往返 / 异步计算跨队列围栏 / 局部纹理上传）：
+
+```
+  ok   COPY queue: 1024 bytes round-tripped through a staging buffer
+  ok   COMPUTE queue: 64 lane dispatch reached a COPY queue readback intact
+  ok   partial upload: 16x16 sub-rect landed at (8,8) with exact bytes
+  ok   partial upload: texels outside the sub-rect untouched
+
+9 checks, 0 failed
+```
 
 `dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾 + 绕序探针 + 纹理 quad）：
 
@@ -205,7 +216,7 @@ uv 渐变、以及 188 的灰：
 
 - **`D3DCompile` 失败路径会崩**：编译出错后紧跟 `libc++abi: Pure virtual function called!`，
   错误信息能打印出来但进程随后退出。
-- **独立 timestamp 采样会随机为 0（已定位到"空 encoder"，未修）**。`EndQuery(TIMESTAMP)` 在没有打开 pass 时
+- ~~**独立 timestamp 采样会随机为 0**~~ → **已修（1×1 渲染 pass 承载）**。`EndQuery(TIMESTAMP)` 在没有打开 pass 时
   必须自己开一个"只挂边界采样"的一次性 pass，因为 Apple 只支持 encoder 边界采样。旧结论是"约 1/3 概率读 0"，
   本轮把它拆成了三个可测变量，每组 8 次、单跑 `dx12_smoke timestamp`：
 
@@ -217,16 +228,33 @@ uv 渐变、以及 188 的灰：
 
   所以**承载类型不是变量**：blit 和 compute 打平，不开 pass 必为 0。失败时两条采样同时为 0（同一 command
   buffer 内全丢），成功的运行里两条都正常递增。结合设备能力（`AtStageBoundary` 是 YES，`AtBlitBoundary` /
-  `AtDispatchBoundary` 都是 NO）可以推断：M4 上"空 encoder 的边界采样"整体不可靠，而唯一被支持的点是渲染
-  pass 的 stage boundary。下一个候选载体是 **1×1 单附件渲染 pass**（clear 一次即可），代价是设备要长期持有
-  一张 1×1 纹理，本轮没做。
+  `AtDispatchBoundary` 都是 NO）就能推出根因：M4 上"空 encoder 的边界采样"整体不可靠，唯一被支持的点是
+  渲染 pass 的 stage boundary。
+
+  修法就是这个推断的直接结果：**用 1×1 单附件渲染 pass 承载**。设备惰性创建一张 1×1 RGBA8 渲染目标
+  （`MTLD3D12Device::GetCounterCarrier()`），孤立时间戳到来时开一个只挂这张纹理的 pass
+  （`loadAction = clear`、`storeAction = dontCare`、不画任何东西），采样钉在 pass 的 end 边界。
+  同口径复测（每组 8 次）：
+
+  | 承载 pass | 非 0 的运行数 |
+  |---|---|
+  | 一次性 blit（旧默认） | 5 / 8 |
+  | 一次性 compute | 3 / 8 |
+  | 不开 pass | 0 / 8 |
+  | **1×1 渲染 pass（新默认）** | **8 / 8** |
+
+  代价是每次孤立时间戳多一个空 pass 编码器（1 像素、不 store），实测对 `dx12_smoke` / `dx12_render` /
+  `dx12_tiles` / `dx12_queues` 四套用例无影响（全绿）。开关改为 `DXMT_D3D12_COUNTER_CARRIER=render|blit|compute|none`，
+  **默认 `render`**，其余取值保留给对比测量。
+
+  更新后的 `dx12_smoke` 结果是 **11/11**，全文里"1 失败（timestamp 偶发）"的口径一并作废。
 
   之前的四组旧实验（往 pass 里塞 fill/copy 更糟、shared/private 存储模式无差别、采样钉在起始边界无改善）
   结论不变，且与此一致：都是同一个"空 encoder"问题的不同侧面。**已知影响**：只有孤立时间戳（列表里没有
   任何渲染/计算 pass 伴随）会踩到；正常游戏的逐 pass 时间戳走 Render/Compute 的 pass 边界，实测正确。
 
-  两个调试用的开关随这次改动一起进来：`DXMT_D3D12_COUNTER_CARRIER=blit|compute|none` 选承载 pass
-  （默认 blit），`dx12_smoke.exe <子串>` 只跑名字匹配的用例，便于单点反复测。
+  两个调试用的开关随这次改动一起进来：`DXMT_D3D12_COUNTER_CARRIER=render|blit|compute|none` 选承载 pass
+  （默认 render），`dx12_smoke.exe <子串>` 只跑名字匹配的用例，便于单点反复测。
 
 ## 真实 DX12 程序实测（2026-12-20）
 
@@ -514,6 +542,8 @@ meson compile -C build
 | 2026-12-20 | **真实第三方 DX12 程序首跑**：Radiance Benchmark（x86-64，光线步进 + compute UAV + HWND 交换链）在本后端完整渲染，日志 0 warn/err、着色器缓存命中；同一 exe 走 Wine 自带 vkd3d 直接 `CreateDevice fallback (hr=0x80070057)` 建不起设备。顺带修掉日志文件流不 flush（真程序被强杀时日志全丢），并排除 RetroArch（PE 无 `.reloc`，Wine 拒绝加载）作为回归入口 |
 
 | 2026-12-20 | 六项能力推进落地并实测（`dx12_tiles.exe`，20 项全绿）：SM 6.2 上报 + 请求夹紧、增强屏障 TRUE、可写 MSAA 纹理创建、独立前后模板掩码、`CreateSwapChainForComposition`（headless 合成链）、`CopyTiles` 逐瓦片真搬运（行号与瓦片带字节校验）；VRS 与 Device11/12、CL8/9 明确不做并记录原因 |
+| 2026-12-20 | 引擎形态用例 `dx12_queues.exe`（COPY 队列往返 / 异步计算跨队列围栏 / 16×16 局部纹理上传）9 项全绿，说明队列与局部上传路径本身没有缺陷 |
+| 2026-12-20 | 时间戳偶发读 0 修掉：承载 pass 改为 1×1 单附件渲染 pass（`GetCounterCarrier()` + `DXMT_D3D12_COUNTER_CARRIER` 默认 `render`），8/8 非 0（blit 对照 5/8）；`dx12_smoke` 从 10/11 变成 11/11，四套用例全绿 |
 
 ## 结论
 

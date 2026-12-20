@@ -279,6 +279,18 @@ public:
   virtual InternalCommandLibrary& GetLib() = 0;
 
   /**
+   * A 1x1 R8G8B8A8 render target owned by the device, created on first use.
+   *
+   * It exists for one reason: a standalone timestamp (EndQuery(TIMESTAMP) with no
+   * pass open) has no work to hang a counter sample on, and on Apple silicon the
+   * only reliable counter sampling point is a render pass stage boundary - an
+   * empty blit or compute encoder loses the sample (measured: 3/8 runs non-zero).
+   * A one-attachment pass whose load action clears and whose store action is
+   * dontCare costs a few microseconds and is thrown away immediately.
+   */
+  virtual MTLD3D12Resource *GetCounterCarrier() = 0;
+
+  /**
    * Built from the internal `cs_pipeline_statistics_resolve` kernel; null when the
    * kernel could not be built, in which case pipeline statistics resolve to zero.
    */

@@ -18,3 +18,7 @@ lib_dxgi = cpp.find_library('dxgi')
 executable('dx12_tiles', ['dx12_tiles_test.cpp'],
   dependencies: [ lib_d3d12, lib_dxgi ]
 )
+
+executable('dx12_queues', ['dx12_queues_test.cpp'],
+  dependencies: [ lib_d3d12, lib_d3dcompiler, lib_dxgi ]
+)

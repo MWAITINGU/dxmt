@@ -21,8 +21,8 @@ forward, as close to the D3DMetal capability surface as it can get.
    - `src/dxmt/dxmt_command.metal` compiles with `xcrun metal`
 
    The three windowless probes shipped in the repo have been run on this machine (Apple M4 + Wine 11.2 + arm64ec);
-   see "Local test results" below: `dx12_smoke` 10 passed / 1 failed (only the flaky timestamp read of 0, see
-   "Known defects"; the case passes as 11/11 when it does not hit), all twelve image / winding / texture assertions of
+   see "Local test results" below: `dx12_smoke` 11/11 (the flaky read of 0 on standalone timestamps was fixed this
+   round, see "Known defects"), all twelve image / winding / texture assertions of
    `dx12_render` pass, and all sixty assertions of `dx12_caps2` (compressed textures / MRT / depth / sRGB) pass.
    Everything else — runtime correctness, performance, stability — is still unknown. "Implemented" in this document
    means the code path exists and links, not that it behaves correctly inside a real application.
@@ -47,7 +47,18 @@ build runs locally: `toolchains/llvm-mingw` (clang 23) + `toolchains/wine` (11.2
 | pipeline_library (incl. PS root-signature linking) | pass |
 | bundle (incl. Clear replay, set-RT-before-record) | pass |
 | shared_handle / shared_by_name (name export + in-process handle table) | pass |
-| queries / timestamps | flaky: a standalone timestamp sample reads back 0 (roughly 1 run in 3; 11/11 when it does not hit) |
+| queries / timestamps | pass (the flaky read of 0 on standalone timestamps is fixed: a 1x1 render pass carries the sample, 8/8 non-zero) |
+
+`dx12_queues.exe` (engine-shaped cases: COPY-queue round trip / async compute across queues / partial texture upload):
+
+```
+  ok   COPY queue: 1024 bytes round-tripped through a staging buffer
+  ok   COMPUTE queue: 64 lane dispatch reached a COPY queue readback intact
+  ok   partial upload: 16x16 sub-rect landed at (8,8) with exact bytes
+  ok   partial upload: texels outside the sub-rect untouched
+
+9 checks, 0 failed
+```
 
 `dx12_render.exe` (a pure DX12 mini renderer: sphere + ground grid + directional light + specular + distance fog +
 winding probes + textured quad):
@@ -224,7 +235,7 @@ Two test-side pitfalls worth recording:
 
 - **The `D3DCompile` failure path crashes**: a compile error is followed by `libc++abi: Pure virtual function
   called!`; the error message prints but the process exits afterwards.
-- **Standalone timestamp samples randomly read 0 (localised to "empty encoder", not fixed).** `EndQuery(TIMESTAMP)`
+- ~~**Standalone timestamp samples randomly read 0**~~ -> **fixed (carried by a 1x1 render pass).** `EndQuery(TIMESTAMP)`
   with no open pass must open a one-shot pass that only carries boundary samples, because Apple only supports encoder
   boundary sampling. The old conclusion was "reads 0 about 1 run in 3"; this round split it into three measurable
   variables, 8 runs each, running only `dx12_smoke timestamp`:
@@ -237,10 +248,26 @@ Two test-side pitfalls worth recording:
 
   So **the carrier type is not the variable**: blit and compute tie, and no pass always yields 0. On failure both
   samples read 0 together (all lost within one command buffer); on success both increment normally. Combined with
-  the device capabilities (`AtStageBoundary` is YES, `AtBlitBoundary` / `AtDispatchBoundary` are NO) the inference is
-  that "boundary sampling on an empty encoder" is unreliable on M4 as a whole, and the only supported point is the
-  render pass stage boundary. The next candidate carrier is a **1×1 single-attachment render pass** (one clear is
-  enough), at the cost of keeping a 1×1 texture alive on the device; not done this round.
+  the device capabilities (`AtStageBoundary` is YES, `AtBlitBoundary` / `AtDispatchBoundary` are NO) the root cause
+  follows directly: "boundary sampling on an empty encoder" is unreliable on M4, and the only supported point is a
+  render pass stage boundary.
+
+  The fix is the direct consequence of that: **carry the sample in a 1x1 single-attachment render pass**. The device
+  lazily creates a 1x1 RGBA8 render target (`MTLD3D12Device::GetCounterCarrier()`); when an isolated timestamp
+  arrives, the list opens a pass holding only that texture (`loadAction = clear`, `storeAction = dontCare`, nothing
+  is drawn) and the sample is pinned to the pass end boundary. Re-measured with the same protocol (8 runs each):
+
+  | Carrier pass | Non-zero runs |
+  |---|---|
+  | one-shot blit (old default) | 5 / 8 |
+  | one-shot compute | 3 / 8 |
+  | no pass | 0 / 8 |
+  | **1x1 render pass (new default)** | **8 / 8** |
+
+  The cost is one extra empty pass encoder per isolated timestamp (one pixel, no store); measured against
+  `dx12_smoke` / `dx12_render` / `dx12_tiles` / `dx12_queues` it changes nothing (all green). The switch is now
+  `DXMT_D3D12_COUNTER_CARRIER=render|blit|compute|none`, **`render` by default**, with the other values kept for
+  comparison. `dx12_smoke` is now **11/11**, so the earlier "1 failed" wording is obsolete.
 
   The four earlier experiments (stuffing fill/copy into the pass is worse, shared/private storage makes no
   difference, sampling pinned at the start boundary does not help) still hold and agree: they are different faces of
@@ -248,8 +275,9 @@ Two test-side pitfalls worth recording:
   accompanying them in the list) hit it; per-pass timestamps in a normal game go through Render/Compute pass
   boundaries and are correct in practice.
 
-  Two debug switches came with this change: `DXMT_D3D12_COUNTER_CARRIER=blit|compute|none` picks the carrier pass
-  (blit by default), and `dx12_smoke.exe <substring>` runs only matching cases so a single point can be retested.
+  Two debug switches came with this change: `DXMT_D3D12_COUNTER_CARRIER=render|blit|compute|none` picks the carrier
+  pass (render by default), and `dx12_smoke.exe <substring>` runs only matching cases so a single point can be
+  retested.
 
 ## Real DX12 application run (2026-12-20)
 
@@ -556,6 +584,7 @@ Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers
 | 2026-12-20 | Shader translation cache (`%LOCALAPPDATA%\dxmt\shader-cache`, key covers the whole parameter chain, CRC32 + version check, atomic write); `GetCachedBlob` returns the content key and the `CachedPSO` replay path works; `MTLBinaryArchive` switched to on by default |
 | 2026-12-20 | Textures/samplers working (12 assertions), new `dx12_caps2`: BC1/3/4/5 decode + BC2/6H/7 byte round trip, MRT, depth test, sRGB render target (60 assertions green); fixed BC footprint, copy offset and subresource block alignment |
 | 2026-12-20 | Flaky zero timestamps localised to "empty encoder boundary sampling": blit 3/8, compute 3/8, no pass 0/8 (8 single runs each), so the carrier type is not the variable; added `DXMT_D3D12_COUNTER_CARRIER` and the `dx12_smoke <substring>` filter |
+| 2026-12-20 | Flaky timestamps fixed with a 1x1 render-pass carrier (8/8 non-zero, blit now 5/8 for comparison); `dx12_smoke` 11/11; `dx12_queues.exe` added (COPY queue, async compute, partial upload, 9/9) |
 | 2026-12-20 | PSO archive fixed on disk: Win32 paths converted to Unix before Metal (they used to write into a `<cache>/C:\...` directory, so the archive never landed); removed the self-managed `.tmp` + rename (it collided with Metal's internal file shuffling and crashed the driver) in favour of writing the target path directly with retries; added `DXMT_D3D12_PSO_CACHE_FLUSH`. Measured: first run writes 38,128 B, second run `opened existing archive`, render test 0 failures |
 | 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
 

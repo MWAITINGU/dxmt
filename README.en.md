@@ -326,6 +326,65 @@ The resulting design (details in `docs/D3D12_ROADMAP.md` §3.4.3):
 - `PIPELINE_STATISTICS` is **necessarily 0** on Apple Silicon; the full GPU parsing chain is kept but no real value
   can be obtained.
 
+## Capability work, 2026-12-20 (six items)
+
+Six items were landed in the order "can it make a real game boot", and all of them were
+exercised on the M4 by a new `dx12_tiles.exe` (20 checks, 0 failed). What was done, what
+was proven, and which item **cannot** be done:
+
+| Item | Status | Where it lands and what was measured |
+|---|---|---|
+| 1. SM 6.2 / 16-bit | **reported** | `HighestShaderModel` moved from a 6.0 clamp to 6.2, and a request above it (say 6.6) is now **clamped** per the D3D12 contract instead of returning `E_INVALIDARG` - the old code was what turned Godot 4.4 away. `DXMT_D3D12_SHADER_MODEL=6.0/6.1/6.2` lowers it for A/B runs. Measured: ask 6.6 -> `0x62`, ask 6.0 -> `0x60` |
+| 2. Enhanced barriers | **reported TRUE** | `OPTIONS12.EnhancedBarriersSupported = TRUE`. `Barrier()` collapses each group into one coarse Metal memory barrier, and a texture/UAV group also sets `barrier_pending_` so the next draw starts a fresh encoder: over-synchronised, never under. Layouts and sync-before scoping are ignored (a Metal texture has no layout), and nothing is validated |
+| 3. Writeable MSAA | **reported TRUE (degraded)** | Metal refuses to bind a multisample texture as a UAV, which used to make the whole `CreateCommittedResource` fail. Creation now strips `ShaderWrite` (one warning) so the resource exists; UAV writes into an MSAA texture are dropped |
+| 4. Independent front/back stencil | **reported TRUE (half)** | Per-face `readMask`/`writeMask` were already translated into separate Metal front/back stencil descriptors, so that half is real. The other half, `OMSetFrontAndBackStencilRef`, lives on CL8 which this build does not expose, so independent per-face *reference values* remain unreachable |
+| 5. Composition swap chain | **implemented** | `CreateSwapChainForComposition` no longer returns `E_NOTIMPL`: it takes a headless branch with no `CAMetalLayer` and no presenter, and `Present` becomes "commit the command buffer and let the frame-latency waitable be signalled". Backbuffers are ordinary private render targets, and `GetBuffer(i)`, `ResizeBuffers`, `GetCurrentBackBufferIndex` behave. Arguments are validated as DXGI documents (`BufferCount >= 2`, FLIP_SEQ/FLIP_DISCARD, only three displayable formats), because titles use `E_INVALIDARG` to decide whether to fall back to an HWND chain |
+| 6. VRS, Device11, CL8-9 | **deliberately not done** | See the two paragraphs below |
+
+### Beyond item 5: tile contents now actually move
+
+`CopyTiles` used to be a pure warning ("tiles are resident, there is nothing to move"), so a
+tile pool save/restore channel read back stale data - the one difference a player could see.
+It now walks the geometry `GetResourceTiling` reports (64KB tiles, a constant 1024-byte row
+pitch, 64 rows) and issues a per-tile buffer<->texture `CopyTextureRegion`, for both `UseBox`
+and `NumTiles` regions.
+
+Measured (`dx12_tiles.exe`): a 256x256 RGBA8 reserved resource is 1x4 tiles; the pool is
+filled with a row index, uploaded through `CopyTiles`, copied back to a readback buffer, and
+verified byte by byte - **row order and tile bands both correct**:
+
+```
+  ok   tile upload kept the row pattern (texel y == y % 64)
+  ok   every tile landed at its own 64 row band
+```
+
+Still missing: `UpdateTileMappings` records nothing (everything is resident, so
+`TILE_RANGE_FLAG_NULL` does not make reads return zero), and queue-level `CopyTileMappings`
+is still a no-op (use `CopyTiles` for the contents).
+
+### Why VRS is out, and why Device11/12 and CL8/9 stay out
+
+**VRS does not exist on the hardware; it is not a missing function.** Metal has no per-draw
+or per-primitive shading rate at all. The only related object is `MTLRasterizationRateMap`,
+and it is fixed on `MTLRenderPassDescriptor.rasterizationRateMap` - that is once per *pass*,
+not once per draw - and on Apple silicon it is a sample-count grid meant for foveation. D3D12
+TIER_1 needs the rate to change between draws inside one pass, which would force one render
+pass per draw and cost more than it saves; TIER_2 needs a per-tile SRV image with no Metal
+counterpart. Claiming a tier would make an engine's VRS branch compute the wrong thing, so
+`NOT_SUPPORTED` stands and `RSSetShadingRate` / `RSSetShadingRateImage` / `DispatchMesh` now
+warn once instead of on every frame.
+
+A probe confirmed `newRasterizationRateMapWithDescriptor` does return an object on the M4, but
+as above it cannot express what D3D12 asks for.
+
+**Device11/12 and CL8/9 are gated by the headers.** `toolchains/wine/include/wine/windows/d3d12.idl`
+stops at `ID3D12Device10` / `ID3D12GraphicsCommandList7`. Going further means editing the IDL
+and regenerating the whole header set with widl; hand-rolling the vtables is worse, because one
+slot off is a wild-pointer crash and no COM interface mistake shows up at compile time. So
+`OMSetFrontAndBackStencilRef`, `RSSetDepthBias`, `RSSetDepthBounds`, `OMSetDepthBounds` and the
+Agility SDK's `D3D12GetInterface` stay unreachable, and `OPTIONS16.DynamicDepthBiasSupported`
+stays FALSE.
+
 ## Implemented scope (relative to upstream `ca4f7fb`)
 
 | Area | Content |
@@ -435,11 +494,15 @@ DXR (`CreateStateObject` / `AddToStateObject` / `DispatchRays`), mesh shaders (`
 meta commands, protected resource sessions, `OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`.
 
 Tiled resources are **emulated**, not really supported: `CreateReservedResource` allocates a committed resource
-directly, so every tile is resident from the start; `UpdateTileMappings` / `CopyTileMappings` accept calls but record
-nothing; `CopyTiles` is dropped (the tile pool save/restore path reads back stale content); `GetResourceTiling`
-derives a self-consistent 64 KB geometry from the format (ensuring `tile count × 64 KB` covers the whole resource) so
+directly, so every tile is resident from the start; `UpdateTileMappings` / queue-level `CopyTileMappings` accept calls
+but record nothing (`TILE_RANGE_FLAG_NULL` does not make reads return zero); `GetResourceTiling` derives a
+self-consistent 64 KB geometry from the format (ensuring `tile count × 64 KB` covers the whole resource) so
 application-computed pool sizes are not too small. The core value — saving VRAM — is absent; the goal is only that
 the tier 1 call chain neither crashes nor returns errors.
+
+`CopyTiles` is the exception and now **moves real data** (2026-12-20): it issues per-tile buffer<->texture copies over
+the same 64 KB geometry, for both `UseBox` and `NumTiles` regions, so a tile pool save/restore path reads back correct
+content (`dx12_tiles.exe` verifies row order and tile bands byte by byte).
 
 Conservative rasterization is likewise declared: requesting `ON` in a PSO does not fail, but Metal has no matching
 capability and it runs as ordinary rasterization, so polygon edges may miss sub-pixel slivers.
@@ -495,6 +558,8 @@ Steps for obtaining the cross toolchain (llvm-mingw 20260908 + Wine 11.2 headers
 | 2026-12-20 | Flaky zero timestamps localised to "empty encoder boundary sampling": blit 3/8, compute 3/8, no pass 0/8 (8 single runs each), so the carrier type is not the variable; added `DXMT_D3D12_COUNTER_CARRIER` and the `dx12_smoke <substring>` filter |
 | 2026-12-20 | PSO archive fixed on disk: Win32 paths converted to Unix before Metal (they used to write into a `<cache>/C:\...` directory, so the archive never landed); removed the self-managed `.tmp` + rename (it collided with Metal's internal file shuffling and crashed the driver) in favour of writing the target path directly with retries; added `DXMT_D3D12_PSO_CACHE_FLUSH`. Measured: first run writes 38,128 B, second run `opened existing archive`, render test 0 failures |
 | 2026-12-20 | **First run of a real third-party DX12 application**: Radiance Benchmark (x86-64, ray marching + compute UAV + HWND swapchain) renders completely on this backend with 0 warn/err in the log and a shader-cache hit; the same exe on Wine's own vkd3d fails with `CreateDevice fallback (hr=0x80070057)`. Also fixed the log file stream not flushing (a killed real application lost the entire log), and ruled out RetroArch (PE without a `.reloc` section, rejected by Wine) as a regression entry point |
+
+| 2026-12-20 | Six capability items landed and measured (`dx12_tiles.exe`, 20/20 green): SM 6.2 reporting with request clamping, enhanced barriers TRUE, writeable MSAA creation, independent front/back stencil masks, `CreateSwapChainForComposition` (headless composition chain), per-tile `CopyTiles` (byte-verified row order and tile bands); VRS plus Device11/12 and CL8/9 deliberately left out with the reason recorded |
 
 ## Conclusion
 

@@ -196,14 +196,22 @@ public:
       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
       D3D12_TILE_MAPPING_FLAGS flags
   ) {
-    // Tiles are emulated as permanently resident (CreateReservedResource
-    // allocates a committed resource and never unmaps), so a mapping update has
-    // nothing to record: every tile already refers to the resource's own
-    // storage and a tile pool saves no memory.
+    /**
+     * Tiles are emulated as permanently resident: CreateReservedResource allocates
+     * a committed resource and nothing is ever unmapped, so a mapping has nothing
+     * to record and the tile pool never saves memory. What is lost, precisely:
+     *  * D3D12_TILE_RANGE_FLAG_NULL (unmap) does not make reads return zero - the
+     *    old contents stay readable;
+     *  * TILE_RANGE_FLAG_SKIP / REUSE_TILE_LOCATION are meaningless here, since
+     *    every tile already owns its storage.
+     * What still works: CopyTiles in both directions and CopyTileMappings'
+     * intent of moving tile *contents*, which is what a streaming system actually
+     * observes (see d3d12_command_list.cpp: CopyTiles).
+     */
     static bool warned = false;
     if (!warned) {
       warned = true;
-      WARN("UpdateTileMappings: tiled resources are emulated as fully resident, mapping updates are no-ops");
+      DEBUG("UpdateTileMappings: tiles are emulated as resident, mapping updates are no-ops");
     }
   };
 
@@ -212,10 +220,18 @@ public:
       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
   ) {
+    /**
+     * Copying mappings between two resident resources is equivalent to copying the
+     * tiles' contents. That copy is implemented on the command list (CopyTiles /
+     * CopyTextureRegion); doing it here would mean encoding a blit on the queue's
+     * own command buffer for a call that is nearly always followed by a CopyTiles
+     * pass anyway. Until then this is a no-op, and a title that relies on it alone
+     * sees the destination tiles keep their previous contents.
+     */
     static bool warned = false;
     if (!warned) {
       warned = true;
-      WARN("CopyTileMappings: tiled resources are emulated as fully resident, mapping updates are no-ops");
+      WARN("CopyTileMappings: queue-level mapping copy is a no-op; use CopyTiles for the contents");
     }
   };
 
@@ -517,6 +533,22 @@ public:
       cmdbuf.presentDrawable(drawable);
     scope.inflight.semaphore = hLantecyWaitable;
 
+    return S_OK;
+  }
+
+  /**
+   * Composition swap chains have no drawable: the backbuffer textures are plain
+   * private render targets, and DXGI says the compositor picks them up through
+   * the surface handle. We have no compositor, so all that is left of Present is
+   * "make the frame's GPU work happen and give the app its throttling signal":
+   * commit the command buffer and let the completion thread signal the latency
+   * waitable, exactly like the on-screen path does after scheduling the drawable.
+   */
+  HRESULT
+  PresentOffscreen(HANDLE hLantecyWaitable, double after) {
+    auto scope = StartCommitting();
+    (void)after; // no drawable, so no minimum-duration present to schedule
+    scope.inflight.semaphore = hLantecyWaitable;
     return S_OK;
   }
 };

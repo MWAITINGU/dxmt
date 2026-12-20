@@ -74,6 +74,13 @@ public:
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
+  /**
+   * Commit with no drawable attached: used by swap chains created through
+   * CreateSwapChainForComposition, which have no window to present to. The
+   * command buffer still has to be committed so the frame's work reaches the GPU
+   * and so the latency waitable is signalled by the completion thread.
+   */
+  virtual HRESULT PresentOffscreen(HANDLE hLantecyWaitable, double after) = 0;
 };
 
 /**

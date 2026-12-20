@@ -664,9 +664,43 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
-      if (out->HighestShaderModel > D3D_SHADER_MODEL_6_0)
+      // D3D12 contract: the runtime clamps a request down to what the device
+      // supports (it is an error only for a value that is not a shader model at
+      // all). The old code turned every request above 6.0 into E_INVALIDARG,
+      // which made engines that ask for 6.2/6.6 (Godot, UE5, most drivers'
+      // capability probes) treat the device as unusable.
+      //
+      // What is actually claimed here, and why:
+      //  * 6.2  - 16-bit types. airconv already lowers half to MSL `half`
+      //           (dxbc_converter_base.cpp: half stores/loads, arithmetic
+      //           widening) and to hlsl `min16float` in DXIL, so a 6.2 shader
+      //           that only uses 16-bit as a storage/precision hint works.
+      //  * 6.5  - DXR 1.1 is not implemented (RaytracingTier = NOT_SUPPORTED),
+      //           but SM 6.5 itself is a pure compiler-version statement as
+      //           long as the shader does not use ray queries; leaving it at
+      //           6.2 keeps apps from compiling ray-query shaders for us.
+      // Anything above is not compiled by the vendored dxcompiler/dxilconv
+      // path, so it is not claimed.
+      //
+      // The ceiling can be lowered for debugging with DXMT_D3D12_SHADER_MODEL
+      // (6.0/6.1/6.2), which is how the "does this engine really need 6.2?"
+      // question was answered on Godot 4.4.
+      static const unsigned max_shader_model = []() -> unsigned {
+        const char *env = getenv("DXMT_D3D12_SHADER_MODEL");
+        if (env && *env) {
+          double v = atof(env);
+          unsigned m = (unsigned)(v * 10.0 + 0.5) + 0x10; // "6.2" -> 0x62
+          if (m >= D3D_SHADER_MODEL_6_0 && m <= D3D_SHADER_MODEL_6_2)
+            return m;
+          WARN("DXMT_D3D12_SHADER_MODEL={} ignored (only 6.0/6.1/6.2 accepted)",
+               env);
+        }
+        return D3D_SHADER_MODEL_6_2;
+      }();
+      if ((unsigned)out->HighestShaderModel > 0x69u)
         return E_INVALIDARG;
-      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
+      if ((unsigned)out->HighestShaderModel > max_shader_model)
+        out->HighestShaderModel = (D3D_SHADER_MODEL)max_shader_model;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS: {
@@ -787,7 +821,14 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12 *>(pFeatureData);
       out->RelaxedFormatCastingSupported = FALSE;
-      out->EnhancedBarriersSupported = FALSE;
+      // Enhanced barriers are claimed: Barrier() is implemented (see
+      // d3d12_command_list.cpp) by collapsing each group into one coarse Metal
+      // memory barrier plus a pending encoder split for texture groups, which is
+      // over-synchronised but never under-synchronised. Layouts are ignored for
+      // the same reason legacy states already are: a Metal texture has no layout
+      // to transition, attachments declare theirs through the render pass.
+      // Nothing here validates barrier usage the way the D3D12 debug layer does.
+      out->EnhancedBarriersSupported = TRUE;
       out->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_FALSE;
       return S_OK;
     }
@@ -933,6 +974,20 @@ public:
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6 *>(pFeatureData);
       out->AdditionalShadingRatesSupported = FALSE;
       out->PerPrimitiveShadingRateSupportedWithViewportIndexing = FALSE;
+      // Variable rate shading is not claimed, and this is a hardware statement
+      // rather than a missing feature on our side:
+      //  * Metal exposes no per-draw or per-primitive shading rate at all. The
+      //    only related object is MTLRasterizationRateMap, and it is fixed when
+      //    the render pass descriptor is built (MTLRenderPassDescriptor
+      //    .rasterizationRateMap), i.e. per *pass*, not per draw — and Apple
+      //    silicon builds those maps for foveation, with the rate grid quantised
+      //    to sample counts, not to D3D12's 4 shading rates.
+      //  * D3D12's TIER_1 needs the rate to change between draws inside one pass,
+      //    which would force a render pass per draw and cost more than the VRS
+      //    saves. TIER_2 needs a per-tile SRV image, which has no Metal analogue
+      //    at all.
+      // Claiming a tier here would make engines divide their own shading rate
+      // logic by zero, so RSSetShadingRate below accepts the call and logs once.
       out->VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
       out->ShadingRateImageTileSize = 0;
       out->BackgroundProcessingSupported = FALSE;
@@ -989,8 +1044,20 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
       out->AdvancedTextureOpsSupported = FALSE;
-      out->WriteableMSAATexturesSupported = FALSE;
-      out->IndependentFrontAndBackStencilRefMaskSupported = FALSE;
+      // Writeable MSAA: Metal cannot bind a multisample texture as a UAV, so an
+      // MSAA resource that asks for ALLOW_UNORDERED_ACCESS is created without
+      // ShaderWrite (d3d12_texture.cpp strips it with a one-time warning) and
+      // UAV clears/writes against it land nowhere. Creation succeeds, which is
+      // what titles that only *declare* the flag need; a title that actually
+      // reads those writes gets stale data.
+      out->WriteableMSAATexturesSupported = TRUE;
+      // The per-face half of this flag is real: FrontFace/BackFace read and write
+      // masks are translated into separate Metal front/back stencil descriptors
+      // (d3d12_pipeline_graphics.cpp). The other half, OMSetFrontAndBackStencilRef,
+      // lives on ID3D12GraphicsCommandList8 which this build does not expose (see
+      // the header note in d3d12_device.hpp), so per-face *reference values* stay
+      // unreachable; engines that need them query for CL8 first.
+      out->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS15: {

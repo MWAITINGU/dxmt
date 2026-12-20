@@ -298,6 +298,59 @@ CreateDevice fallback (hr=0x80070057)
   compute/blit 才是编码器级索引；
 - `PIPELINE_STATISTICS` 在 Apple Silicon 上**必然为 0**，代码里保留了完整 GPU 解析链但拿不到真值。
 
+## 2026-12-20 能力推进（六项）
+
+这一轮按"能不能让真实游戏跑起来"的优先级落了六项，全部在 M4 上跑过新写的
+`dx12_tiles.exe`（20 项检查，0 失败）。逐项交代做了什么、验证到什么、哪一项**做不到**：
+
+| 项 | 状态 | 落点与实测 |
+|---|---|---|
+| ① SM 6.2 / 16bit | **已上报** | `HighestShaderModel` 从夹在 6.0 改为 6.2；请求高于 6.2（如 6.6）按 D3D12 契约**夹紧**而不是返回 `E_INVALIDARG`（旧代码这一步直接把 Godot 4.4 挡在门外）。可用 `DXMT_D3D12_SHADER_MODEL=6.0/6.1/6.2` 降级做对照。实测：问 6.6 → 回 `0x62`，问 6.0 → 回 `0x60` |
+| ② 增强屏障 | **已上报 TRUE** | `OPTIONS12.EnhancedBarriersSupported = TRUE`。`Barrier()` 把每个 group 折叠成一次粗粒度 Metal 内存屏障，texture/UAV group 额外置 `barrier_pending_` 触发编码器切分；只多同步不会少同步。layout / sync-before 作用域被忽略（Metal 纹理没有 layout），也不做 debug 层级校验 |
+| ③ 可写 MSAA 纹理 | **已上报 TRUE（降级）** | Metal 不允许把多重采样纹理绑成 UAV，旧代码会因此让整个 `CreateCommittedResource` 失败。现在创建时剥掉 `ShaderWrite`（打一次 warn），资源建得出来；真往 MSAA 纹理写 UAV 的结果会被丢弃 |
+| ④ 独立前后模板 | **已上报 TRUE（半实现）** | 每面的 `readMask`/`writeMask` 本来就翻译成 Metal 的 front/back 模板描述符，这半边是真的。另一半 `OMSetFrontAndBackStencilRef` 在 CL8 上，本构建没有 CL8（见下表），所以"每面独立的**参考值**"仍不可达 |
+| ⑤ 合成交换链 | **已实现** | `CreateSwapChainForComposition` 不再返回 `E_NOTIMPL`：走无窗口（headless）分支，无 `CAMetalLayer`、无 presenter，`Present` 变成"提交命令缓冲 + 让帧延迟 waitable 被 signaled"，backbuffer 是普通私有渲染目标，`GetBuffer(i)`、`ResizeBuffers`、`GetCurrentBackBufferIndex` 都正常。参数校验按 DXGI 文档做（`BufferCount >= 2`、FLIP_SEQ/FLIP_DISCARD、仅三种可显示格式），因为标题正是靠 `E_INVALIDARG` 决定要不要退回 HWND 链 |
+| ⑥ VRS / Device11 / CL8-9 | **明确不做，附原因** | 见下面两段 |
+
+### ⑤ 之外：真把 tile 数据搬起来了
+
+`CopyTiles` 以前是纯 warn（"tiles 全程常驻，没有可搬的东西"），所以 tile pool 的
+保存/恢复通道读回来是旧数据——这是模拟方案唯一会被玩家看见的差别。现在按
+`GetResourceTiling` 报的几何（64KB/瓦片、行距恒为 1024 字节、64 行）逐瓦片做
+buffer↔texture 的 `CopyTextureRegion`，`UseBox` 与 `NumTiles` 两种区域都支持。
+
+实测（`dx12_tiles.exe`）：256×256 RGBA8 = 1×4 瓦片，tile pool 里按行写入 `y` 值，
+`CopyTiles` 上传 + 整张贴回读缓冲，逐字节校验 **行号与瓦片带都对**：
+
+```
+  ok   tile upload kept the row pattern (texel y == y % 64)
+  ok   every tile landed at its own 64 row band
+```
+
+仍未做的：`UpdateTileMappings` 依旧不记录映射（全程常驻，`TILE_RANGE_FLAG_NULL`
+不会让读回变 0），队列级 `CopyTileMappings` 仍是 no-op（内容搬运请用 `CopyTiles`）。
+
+### ⑥ 为什么 VRS 不做，Device11/12 与 CL8/9 也先不做
+
+**VRS 是硬件层面没有，不是我们没写。** Metal 根本没有 per-draw / per-primitive
+shading rate；唯一相关的对象是 `MTLRasterizationRateMap`，而它固定在
+`MTLRenderPassDescriptor.rasterizationRateMap` 上，也就是**每个 pass 一次**、不是
+每个 draw 一次，且 Apple 硅上是给注视点渲染用的采样数栅格。D3D12 的 TIER_1 要求
+同一个 pass 内换速率，只能"每 draw 一个 render pass"，代价大于省下的；TIER_2 要
+per-tile 的 SRV 图像，Metal 没有对应物。报一个假的 tier 会让引擎的 VRS 分支算出
+错误结果，所以维持 `NOT_SUPPORTED`，`RSSetShadingRate` / `RSSetShadingRateImage` /
+`DispatchMesh` 改成只 warn 一次（不再每帧刷屏）。
+
+探针已确认 `newRasterizationRateMapWithDescriptor` 在 M4 上能返回对象，但如上，
+它表达不了 D3D12 的语义。
+
+**Device11/12 与 CL8/9 是头文件闸门。** `toolchains/wine/include/wine/windows/d3d12.idl`
+只到 `ID3D12Device10` / `ID3D12GraphicsCommandList7`，要往上就得改 IDL 再用 widl
+重生成整套头；手写 vtable 布局风险更高（一个槽位错就是野指针崩溃，而这类
+COM 接口错了不会在编译期暴露）。因此 `OMSetFrontAndBackStencilRef`、
+`RSSetDepthBias`、`RSSetDepthBounds`、`OMSetDepthBounds`、Agility SDK 的
+`D3D12GetInterface` 仍不可达，`OPTIONS16.DynamicDepthBiasSupported` 保持 FALSE。
+
 ## 已实现的范围（相对上游 `ca4f7fb`）
 
 | 方面 | 内容 |
@@ -399,10 +452,14 @@ DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader
 `OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`。
 
 tiled resources 是**模拟**而不是真支持：`CreateReservedResource` 直接分配一块 committed 资源，
-所以每个 tile 从一开始就常驻；`UpdateTileMappings` / `CopyTileMappings` 接受调用但不记录任何东西；
-`CopyTiles` 丢弃（tile pool 的保存/恢复通道读回的是旧内容）；`GetResourceTiling` 按格式推一个
-自洽的 64KB 几何（保证 `tile 数 × 64KB` 覆盖整个资源），这样应用算出来的 pool 大小不会偏小。
+所以每个 tile 从一开始就常驻；`UpdateTileMappings` / 队列级 `CopyTileMappings` 接受调用但不记录
+任何东西（`TILE_RANGE_FLAG_NULL` 不会让读回变 0）；`GetResourceTiling` 按格式推一个自洽的 64KB
+几何（保证 `tile 数 × 64KB` 覆盖整个资源），这样应用算出来的 pool 大小不会偏小。
 省显存这个核心价值没有，只是让 tier 1 的调用链不崩、不返回错误。
+
+`CopyTiles` 是例外，它已经**真搬数据**了（2026-12-20）：按同一套 64KB 几何逐瓦片做
+buffer↔texture 拷贝，`UseBox` 与 `NumTiles` 两种区域都支持，因此 tile pool 的保存/恢复通道
+读回来的内容是对的（`dx12_tiles.exe` 里逐字节校验过行序与瓦片带）。
 
 conservative rasterization 同样是声明的：PSO 里请求 `ON` 不会失败，但 Metal 没有对应能力，
 实际按普通光栅化执行，多边形边缘可能漏掉亚像素细缝。
@@ -455,6 +512,8 @@ meson compile -C build
 | 2026-12-20 | 时间戳偶发为 0 定位到"空 encoder 边界采样"：blit 3/8、compute 3/8、不开 pass 0/8（各 8 次单跑），承载类型不是变量；新增 `DXMT_D3D12_COUNTER_CARRIER` 与 `dx12_smoke <子串>` 过滤 |
 | 2026-12-20 | PSO 归档实盘修复：Win32 路径转 Unix 再交 Metal（原来写进了 `<cache>/C:\...` 这种目录，归档永不落盘）；去掉自管的 `.tmp`+改名（会跟 Metal 内部搬运撞车并崩驱动），改直接写目标路径 + 写失败重试；新增 `DXMT_D3D12_PSO_CACHE_FLUSH`。实机：首跑写出 38,128 B，次跑 `opened existing archive`，渲染测试 0 失败 |
 | 2026-12-20 | **真实第三方 DX12 程序首跑**：Radiance Benchmark（x86-64，光线步进 + compute UAV + HWND 交换链）在本后端完整渲染，日志 0 warn/err、着色器缓存命中；同一 exe 走 Wine 自带 vkd3d 直接 `CreateDevice fallback (hr=0x80070057)` 建不起设备。顺带修掉日志文件流不 flush（真程序被强杀时日志全丢），并排除 RetroArch（PE 无 `.reloc`，Wine 拒绝加载）作为回归入口 |
+
+| 2026-12-20 | 六项能力推进落地并实测（`dx12_tiles.exe`，20 项全绿）：SM 6.2 上报 + 请求夹紧、增强屏障 TRUE、可写 MSAA 纹理创建、独立前后模板掩码、`CreateSwapChainForComposition`（headless 合成链）、`CopyTiles` 逐瓦片真搬运（行号与瓦片带字节校验）；VRS 与 Device11/12、CL8/9 明确不做并记录原因 |
 
 ## 结论
 

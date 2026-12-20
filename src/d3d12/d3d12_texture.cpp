@@ -111,10 +111,26 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
     Usage |= WMTTextureUsageRenderTarget;
   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-    Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-    if (Format.PixelFormat == WMTPixelFormatR32Uint || Format.PixelFormat == WMTPixelFormatR32Sint ||
-        (Format.PixelFormat == WMTPixelFormatRG32Uint && Device.supportsFamily(WMTGPUFamilyApple8)))
-      Usage |= WMTTextureUsageShaderAtomic;
+    if (InfoOut.sample_count > 1) {
+      // Metal refuses ShaderWrite (and ShaderAtomic) on a multisample texture:
+      // createTextureWithDescriptor: returns nil for that combination, which used
+      // to make the whole CreateCommittedResource fail. OPTIONS14 now claims
+      // WriteableMSAATexturesSupported, so creation must succeed; the write side
+      // is dropped and the first such resource says so once. Sampling an MSAA
+      // texture (texture2d_ms read) is still allowed.
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        WARN("texture: MSAA UAV requested ({} samples); ShaderWrite dropped - UAV "
+             "writes to MSAA resources are ignored on Metal",
+             InfoOut.sample_count);
+      }
+    } else {
+      Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+      if (Format.PixelFormat == WMTPixelFormatR32Uint || Format.PixelFormat == WMTPixelFormatR32Sint ||
+          (Format.PixelFormat == WMTPixelFormatRG32Uint && Device.supportsFamily(WMTGPUFamilyApple8)))
+        Usage |= WMTTextureUsageShaderAtomic;
+    }
   }
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
     Usage |= WMTTextureUsageShaderRead;

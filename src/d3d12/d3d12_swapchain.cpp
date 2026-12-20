@@ -155,8 +155,22 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
 
   std::vector<Com<MTLD3D12Resource>> backbuffers_;
 
+  /**
+   * A swap chain created through CreateSwapChainForComposition has no HWND: DXGI
+   * hands the backbuffers to a compositor through a surface handle, and on Wine
+   * there is neither a compositor nor a Metal view to attach. Everything window
+   * related is therefore skipped and Present() becomes a commit-only path
+   * (queue_->PresentOffscreen). The backbuffers themselves are ordinary private
+   * render targets, so rendering into them and reading them back through
+   * GetBuffer(i) works exactly as on the on-screen path.
+   */
+  bool headless_ = false;
+
   bool
   LayerSupportEDR() {
+    // No layer on a composition swap chain, so no EDR headroom to report.
+    if (headless_ || !presenter)
+      return false;
     WMTEDRValue edr_value;
     MetalLayer_getEDRValue(layer_weak_, &edr_value);
     return edr_value.maximum_potential_edr_color_component_value > 1.0f;
@@ -173,19 +187,34 @@ public:
       factory_(pFactory),
       queue_(pQueue),
       hWnd(hWnd),
-      monitor_(wsi::getWindowMonitor(hWnd)),
+      monitor_(hWnd ? wsi::getWindowMonitor(hWnd) : nullptr),
       desc_(*pDesc),
       hud(WMT::DeveloperHUDProperties::instance()),
       lib(pDevice->GetMTLDevice()) {
 
-    native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
+    if (hWnd) {
+      native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
 
-    if (!native_view_) {
-      ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
-      abort();
+      if (!native_view_) {
+        ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
+        abort();
+      }
+
+      presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
+    } else {
+      // Composition swap chain: no view, no presenter, no window to size against.
+      // DXGI requires a non-zero size here, so an app that passes 0x0 gets the
+      // documented E_INVALIDARG from the factory instead of a guessed size; the
+      // fallback below only exists so that a chain resized to 0x0 later still has
+      // a valid texture to keep GetBuffer(0) alive.
+      headless_ = true;
+      if (desc_.Width == 0 || desc_.Height == 0) {
+        WARN("DXGISwapChain: composition swap chain without a size, defaulting to 1280x720");
+        desc_.Width = 1280;
+        desc_.Height = 720;
+      }
+      init_refresh_rate_ = 60.0;
     }
-
-    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
 
     frame_latency = kSwapchainLatency;
     present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
@@ -195,7 +224,8 @@ public:
     }
 
     if (desc_.Width == 0 || desc_.Height == 0) {
-      wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+      if (!headless_)
+        wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     }
 
     if (pFullscreenDesc) {
@@ -203,15 +233,22 @@ public:
     } else {
       fullscreen_desc_.Windowed = true;
     }
-
-    preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
-    wsi::WsiMode current_mode;
-    if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
-        current_mode.refreshRate.numerator != 0) {
-      init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
+    if (headless_) {
+      // A composition swap chain has no output to go fullscreen on.
+      fullscreen_desc_.Windowed = TRUE;
     }
 
-    hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
+    preferred_max_frame_rate = Config::getInstance().getOption<int>("d3d12.preferredMaxFrameRate", 0);
+    if (!headless_) {
+      wsi::WsiMode current_mode;
+      if (wsi::getCurrentDisplayMode(monitor_, &current_mode) && current_mode.refreshRate.denominator != 0 &&
+          current_mode.refreshRate.numerator != 0) {
+        init_refresh_rate_ = (double)current_mode.refreshRate.numerator / (double)current_mode.refreshRate.denominator;
+      }
+    }
+
+    if (!headless_)
+      hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
 
     backbuffer_desc_ = D3D12_RESOURCE_DESC{
         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -234,8 +271,10 @@ public:
   }
 
   ~MTLD3D12SwapChain() {
-    WMT::ReleaseMetalView(native_view_);
-    native_view_ = {};
+    if (native_view_) {
+      WMT::ReleaseMetalView(native_view_);
+      native_view_ = {};
+    }
     CloseHandle(present_semaphore_);
   };
 
@@ -388,7 +427,8 @@ public:
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
 
-    presenter->changeGammaRamp(nullptr);
+    if (presenter)
+      presenter->changeGammaRamp(nullptr);
 
     return S_OK;
   }
@@ -497,7 +537,10 @@ public:
   HRESULT
   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT Flags) {
     if (Width == 0 || Height == 0) {
-      wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+      // No window to measure on a composition chain: keep the current size, and if
+      // that is somehow 0x0 fall through to the 1x1 guard below.
+      if (!headless_)
+        wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     } else {
       desc_.Width = Width;
       desc_.Height = Height;
@@ -591,6 +634,11 @@ public:
 
   void
   ApplyLayerProps() {
+    // No layer (composition chain), so nothing to configure: the colour space and
+    // size are recorded in the swap chain object and reported back, but no CAMetalLayer
+    // exists to receive them.
+    if (headless_ || !presenter)
+      return;
     auto target_color_space = ConvertColorSpace(
         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
         LayerSupportEDR()
@@ -731,7 +779,14 @@ public:
     );
 
     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+    if (headless_) {
+      // Nothing to show, but the frame still has to be committed and the latency
+      // waitable still has to be signalled, or a title that waits on
+      // GetFrameLatencyWaitableObject() hangs on its first frame.
+      hr = queue_->PresentOffscreen(present_semaphore_, vsync_duration);
+    } else {
+      hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+    }
 
     presentation_count_ += 1;
 
@@ -884,7 +939,7 @@ public:
   HRESULT STDMETHODCALLTYPE
   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
-    if (presenter->changeLayerColorSpace(target_color_space)) {
+    if (presenter && presenter->changeLayerColorSpace(target_color_space)) {
       // TODO(d3d12): flush command queue
     }
     colorspace_ = ColorSpace;

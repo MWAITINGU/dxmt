@@ -105,7 +105,9 @@ public:
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) {
     InitReturnPtr(ppSwapChain);
 
-    if (!ppSwapChain || !pDesc || !hWnd || !pDevice)
+    // hWnd may be null: that is CreateSwapChainForComposition, whose backbuffers
+    // go to a compositor instead of a window. Everything below tolerates it.
+    if (!ppSwapChain || !pDesc || !pDevice)
       return DXGI_ERROR_INVALID_CALL;
 
     Com<IMTLSwapChainFactory> swapchain_factory;
@@ -117,8 +119,9 @@ public:
     // Make sure the back buffer size is not zero
     DXGI_SWAP_CHAIN_DESC1 desc = *pDesc;
 
-    wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
-                       desc.Height ? nullptr : &desc.Height);
+    if (hWnd)
+      wsi::getWindowSize(hWnd, desc.Width ? nullptr : &desc.Width,
+                         desc.Height ? nullptr : &desc.Height);
 
     // If necessary, set up a default set of
     // fullscreen parameters for the swap chain
@@ -142,6 +145,8 @@ public:
       IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
+    if (!hWnd)
+      return DXGI_ERROR_INVALID_CALL;
     return CreateSwapChainBase(pDevice, hWnd, pDesc, pFullscreenDesc,
                                pRestrictToOutput, ppSwapChain);
   }
@@ -156,14 +161,53 @@ public:
     return E_NOTIMPL;
   }
 
+  /**
+   * CreateSwapChainForComposition: the swap chain a WinUI / SwapChainPanel /
+   * DirectComposition app renders into. There is no window and no compositor under
+   * Wine, so what is delivered is the part that can be honoured for real: real
+   * backbuffers, real Present() ordering and real frame-latency throttling, with
+   * nothing on screen. Argument validation below follows the documented contract,
+   * because titles probe it with an illegal combination and fall back to an HWND
+   * chain when they get E_INVALIDARG - silently accepting everything would steal
+   * that fallback and leave them rendering into a void.
+   */
   DXMT_HOTPATCHABLE
   HRESULT STDMETHODCALLTYPE CreateSwapChainForComposition(
       IUnknown *pDevice, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
     InitReturnPtr(ppSwapChain);
 
-    ERR("Not implemented");
-    return E_NOTIMPL;
+    if (!ppSwapChain || !pDesc || !pDevice)
+      return DXGI_ERROR_INVALID_CALL;
+
+    if (pDesc->Width == 0 || pDesc->Height == 0)
+      return DXGI_ERROR_INVALID_CALL;
+
+    if (pDesc->BufferCount < 2 ||
+        (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+         pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD))
+      return DXGI_ERROR_INVALID_CALL;
+
+    if (pDesc->AlphaMode != DXGI_ALPHA_MODE_IGNORE &&
+        pDesc->AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED)
+      return DXGI_ERROR_INVALID_CALL;
+
+    switch (pDesc->Format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      break;
+    default:
+      return DXGI_ERROR_INVALID_CALL;
+    }
+
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
+    fsDesc.Windowed = TRUE;
+    fsDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    fsDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+
+    return CreateSwapChainBase(pDevice, nullptr, pDesc, &fsDesc,
+                               pRestrictToOutput, ppSwapChain);
   }
 
   HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter,

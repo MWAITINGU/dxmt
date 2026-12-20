@@ -1517,20 +1517,161 @@ public:
     cmd_cp.dst = pDst->texture->current()->texture();
   };
 
+  /**
+   * Tile geometry, mirroring MTLD3D12DeviceImpl::GetResourceTiling so that a tile
+   * index means the same thing on both sides. 64KB per tile, 64 texel rows, a row
+   * pitch of exactly 1024 bytes (8192 texels-worth of bits per row), one texel
+   * deep. The pitch being a constant is what makes the linear-buffer side of a
+   * tile copy expressible as a D3D12_PLACED_SUBRESOURCE_FOOTPRINT.
+   */
+  struct TileGeometry {
+    D3D12_TILE_SHAPE shape;
+    std::vector<D3D12_SUBRESOURCE_TILING> tilings;
+    UINT num_subresources;
+  };
+
+  bool
+  QueryTileGeometry(ID3D12Resource *resource, TileGeometry &out) {
+    UINT total = 0;
+    D3D12_PACKED_MIP_INFO packed = {};
+    UINT count = 0;
+    device_->GetResourceTiling(resource, &total, &packed, &out.shape, &count, 0, nullptr);
+    if (!out.shape.WidthInTexels || !out.shape.HeightInTexels)
+      return false;
+    out.tilings.resize(total ? total : 1);
+    count = (UINT)out.tilings.size();
+    device_->GetResourceTiling(resource, nullptr, &packed, &out.shape, &count, 0, out.tilings.data());
+    out.num_subresources = count;
+    return count != 0;
+  }
+
+  /**
+   * One tile <=> one tightly packed 64KB block of the linear buffer.
+   *
+   * With tiles emulated as fully resident there is no unmap step, so this is the
+   * only place where the difference to real tiled resources used to be visible:
+   * a save/restore channel through a tile-pool buffer. Copying the texels in and
+   * out makes that channel behave, even though no memory is saved.
+   */
+  void
+  CopyOneTile(
+      ID3D12Resource *tiled, UINT subresource, UINT tile_x, UINT tile_y, UINT tile_z, const TileGeometry &geom,
+      ID3D12Resource *buffer, UINT64 buffer_offset, bool buffer_to_resource
+  ) {
+    auto desc = tiled->GetDesc();
+    auto extent = GetResourceExtent(desc, subresource % (desc.MipLevels ? desc.MipLevels : 1));
+    UINT origin_x = tile_x * geom.shape.WidthInTexels;
+    UINT origin_y = tile_y * geom.shape.HeightInTexels;
+    UINT origin_z = tile_z * geom.shape.DepthInTexels;
+    if (origin_x >= (UINT)extent.right || origin_y >= (UINT)extent.bottom || origin_z >= (UINT)extent.back)
+      return;
+    UINT width = std::min<UINT>(geom.shape.WidthInTexels, (UINT)extent.right - origin_x);
+    UINT height = std::min<UINT>(geom.shape.HeightInTexels, (UINT)extent.bottom - origin_y);
+    UINT depth = std::min<UINT>(geom.shape.DepthInTexels, (UINT)extent.back - origin_z);
+
+    D3D12_TEXTURE_COPY_LOCATION buffer_loc = {};
+    buffer_loc.pResource = buffer;
+    buffer_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    buffer_loc.PlacedFootprint.Offset = buffer_offset;
+    buffer_loc.PlacedFootprint.Footprint.Format = desc.Format;
+    buffer_loc.PlacedFootprint.Footprint.Width = width;
+    buffer_loc.PlacedFootprint.Footprint.Height = height;
+    buffer_loc.PlacedFootprint.Footprint.Depth = depth;
+    buffer_loc.PlacedFootprint.Footprint.RowPitch = 1024; // 8192 bits per row, constant by construction
+    D3D12_TEXTURE_COPY_LOCATION resource_loc = {};
+    resource_loc.pResource = tiled;
+    resource_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    resource_loc.SubresourceIndex = subresource;
+
+    if (buffer_to_resource) {
+      D3D12_BOX src_box = {0, 0, 0, width, height, depth};
+      CopyTextureRegion(&resource_loc, origin_x, origin_y, origin_z, &buffer_loc, &src_box);
+    } else {
+      D3D12_BOX src_box = {
+          (UINT)origin_x, (UINT)origin_y, (UINT)origin_z, (UINT)origin_x + width, (UINT)origin_y + height,
+          (UINT)origin_z + depth};
+      CopyTextureRegion(&buffer_loc, 0, 0, 0, &resource_loc, &src_box);
+    }
+  }
+
   void STDMETHODCALLTYPE CopyTiles(
       ID3D12Resource *tiled_resource, const D3D12_TILED_RESOURCE_COORDINATE *tile_region_start_coordinate,
       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
       D3D12_TILE_COPY_FLAGS flags
   ) {
-    // Tiles are emulated as fully resident, so the resource already holds the
-    // data a tile pool would have held; there is nowhere for a copy to go. A
-    // save/restore channel through a linear buffer therefore reads back stale
-    // contents, which is the one visible difference from real tiled resources.
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
-      WARN("CopyTiles: tiled resources are emulated as fully resident, tile-pool copies are dropped");
+    if (!tiled_resource || !tile_region_start_coordinate || !tile_region_size || !buffer)
+      return;
+
+    const bool buffer_to_resource = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
+    auto desc = tiled_resource->GetDesc();
+
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      // A buffer resource tiles as plain 64KB blocks, so the tile copy is the
+      // buffer copy it would have been on real hardware.
+      UINT64 tiles = tile_region_size->UseBox ? tile_region_size->NumTiles : tile_region_size->NumTiles;
+      if (!tiles)
+        return;
+      UINT64 byte_count = tiles * 65536ull;
+      UINT64 resource_offset = tile_region_start_coordinate->X * 65536ull;
+      if (buffer_to_resource)
+        CopyBufferRegion(tiled_resource, resource_offset, buffer, buffer_offset, byte_count);
+      else
+        CopyBufferRegion(buffer, buffer_offset, tiled_resource, resource_offset, byte_count);
+      return;
     }
+
+    TileGeometry geom;
+    if (!QueryTileGeometry(tiled_resource, geom))
+      return;
+
+    const UINT subresource = tile_region_start_coordinate->Subresource;
+    if (subresource >= geom.num_subresources)
+      return;
+    auto &tiling = geom.tilings[subresource];
+
+    if (!PreBlit())
+      return;
+
+    UINT64 tile_index_in_buffer = 0;
+    auto emit = [&](UINT tx, UINT ty, UINT tz) {
+      CopyOneTile(
+          tiled_resource, subresource, tx, ty, tz, geom, buffer, buffer_offset + tile_index_in_buffer * 65536ull,
+          buffer_to_resource
+      );
+      tile_index_in_buffer++;
+    };
+
+    if (tile_region_size->UseBox) {
+      UINT x_end = std::min<UINT>(tiling.WidthInTiles, tile_region_start_coordinate->X + tile_region_size->Width);
+      UINT y_end = std::min<UINT>(tiling.HeightInTiles, tile_region_start_coordinate->Y + tile_region_size->Height);
+      UINT z_end = std::min<UINT>(tiling.DepthInTiles, tile_region_start_coordinate->Z + tile_region_size->Depth);
+      for (UINT z = tile_region_start_coordinate->Z; z < z_end; z++)
+        for (UINT y = tile_region_start_coordinate->Y; y < y_end; y++)
+          for (UINT x = tile_region_start_coordinate->X; x < x_end; x++)
+            emit(x, y, z);
+    } else {
+      // NumTiles consecutive tiles from the coordinate, walking the subresource
+      // row-major in tile space. Engines use this to save a whole mip at once.
+      UINT linear = tile_region_start_coordinate->X +
+                    (tile_region_start_coordinate->Y + tile_region_start_coordinate->Z * tiling.HeightInTiles) *
+                        tiling.WidthInTiles;
+      UINT total = tiling.WidthInTiles * tiling.HeightInTiles * tiling.DepthInTiles;
+      UINT count = std::min<UINT>(tile_region_size->NumTiles, total > linear ? total - linear : 0);
+      if (count != tile_region_size->NumTiles) {
+        static bool warned = false;
+        if (!warned) {
+          warned = true;
+          WARN("CopyTiles: region runs past the end of subresource ", subresource, ", clamping to ", count, " tiles");
+        }
+      }
+      for (UINT i = 0; i < count; i++, linear++) {
+        UINT x = linear % tiling.WidthInTiles;
+        UINT y = (linear / tiling.WidthInTiles) % tiling.HeightInTiles;
+        UINT z = linear / (tiling.WidthInTiles * tiling.HeightInTiles);
+        emit(x, y, z);
+      }
+    }
+    return;
   };
 
   void STDMETHODCALLTYPE ResolveSubresource(
@@ -2996,16 +3137,29 @@ public:
 
   void STDMETHODCALLTYPE
   RSSetShadingRate(D3D12_SHADING_RATE BaseShadingRate, const D3D12_SHADING_RATE_COMBINER *pCombiners) {
-    // Variable rate shading has no Metal equivalent here; the device reports
-    // D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED.
-    if (BaseShadingRate != D3D12_SHADING_RATE_1X1)
-      WARN("RSSetShadingRate: variable rate shading is not supported, ignoring");
+    (void)pCombiners;
+    // The tier is reported as NOT_SUPPORTED, so a compliant title never asks for a
+    // rate above 1x1. Engines that set it anyway (some UE5 paths do) are not worth
+    // a warning per draw: log the first one only.
+    if (BaseShadingRate != D3D12_SHADING_RATE_1X1) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        WARN("RSSetShadingRate: rate {:#x} ignored (Metal has no VRS; see OPTIONS6)",
+             (unsigned)BaseShadingRate);
+      }
+    }
   }
 
   void STDMETHODCALLTYPE
   RSSetShadingRateImage(ID3D12Resource *pShadingRateImage) {
-    if (pShadingRateImage)
-      WARN("RSSetShadingRateImage: variable rate shading is not supported, ignoring");
+    if (pShadingRateImage) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        WARN("RSSetShadingRateImage: shading rate image ignored (no Metal VRS)");
+      }
+    }
   }
 
   void STDMETHODCALLTYPE
@@ -3017,11 +3171,14 @@ public:
   void STDMETHODCALLTYPE
   Barrier(UINT32 BarrierGroupNum, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     /**
-    Enhanced barriers are still reported as unsupported so titles keep issuing the
-    legacy transitions this backend understands, but a title that calls this anyway
-    must not lose ordering: every group collapses into one coarse memory barrier in
-    the open pass. Layout changes themselves are ignored because Metal textures do
-    not need them (each attachment sets its layout through the render pass).
+    Enhanced barriers are claimed (OPTIONS12.EnhancedBarriersSupported = TRUE), so
+    this is now the primary path for titles built against Agility-era headers.
+    Semantics: every group collapses into one coarse Metal memory barrier in the
+    open pass, and a texture/UAV group also sets barrier_pending_ so the next draw
+    starts a fresh encoder. That is a superset of the ordering the title asked for.
+    What is *not* done: layouts (a Metal texture has none), sync-before/after
+    scoping (all barriers are at least as strict as AtStageBoundary ordering allows),
+    and any validation of illegal usage - the D3D12 debug layer does that, we do not.
     */
     if (!BarrierGroupNum || !pBarrierGroups)
       return;
@@ -3032,9 +3189,6 @@ public:
       if (pBarrierGroups[i].Type != D3D12_BARRIER_TYPE_GLOBAL)
         barrier_pending_ = true;
     }
-    // Enhanced barriers are reported as unsupported; the legacy resource state
-    // transitions that the application issues separately remain authoritative.
-    WARN("Barrier: enhanced barriers are not supported, ignoring ", BarrierGroupNum, " group(s)");
   }
 };
 

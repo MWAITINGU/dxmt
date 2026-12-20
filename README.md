@@ -18,7 +18,8 @@
    
    **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
-   1 失败（仅 timestamp 偶发读到 0），`dx12_render` 的八项画面/绕序断言全部通过。
+   1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
+   `dx12_render` 的八项画面/绕序断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
@@ -40,7 +41,7 @@
 | pipeline_library（含 PS 根签名链接） | 通过 |
 | bundle（含 Clear 重放、先设 RT 再录制） | 通过 |
 | shared_handle / shared_by_name（name 导出 + 进程内句柄表） | 通过 |
-| queries / timestamps | 偶发失败：首次采样读回 0（3 次里 1 次） |
+| queries / timestamps | 偶发失败：独立时间戳采样读回 0（约 3 次里 1 次，通过时全绿 11/11） |
 
 `dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾 + 绕序探针）：
 
@@ -107,8 +108,23 @@
 
 - **`D3DCompile` 失败路径会崩**：编译出错后紧跟 `libc++abi: Pure virtual function called!`，
   错误信息能打印出来但进程随后退出。
-- **首个 timestamp 采样偶发为 0**：`EndQuery(TIMESTAMP)` 在无 pass 时把采样塞进 `pending_counter_samples_`，
-  修过一轮后连续三次里仍有一次读到 0。
+- **独立 timestamp 采样偶发为 0（未定位）**。`EndQuery(TIMESTAMP)` 在没有打开 pass 时会给这条采样单独开一个
+  一次性 blit pass，并把采样钉在这个 encoder 的**结束边界**上（Apple 只支持 encoder 边界采样）。
+  症状：这一对采样里有时整对读回 0，约 3 次运行出现 1 次。本轮做了四组对照，每组连跑 6 次：
+
+  | 变体 | 采样非 0 的运行数 |
+  |---|---|
+  | 基线（空 blit pass + 结束边界） | 4 / 6 |
+  | 在 pass 里加一条 4 字节 `fillBuffer` | 1 / 6 |
+  | 在 pass 里加一条 4 字节 buffer→buffer 拷贝 | 1 / 6 |
+  | 采样改钉在 encoder **起始**边界 | 2 / 6 |
+  | 采样缓冲存储模式 shared → private | 3 / 6 |
+
+  也就是说：往这个 pass 里塞任何真实命令都只会更糟，存储模式和边界选择都不是原因。真正的分界点目前指向
+  "只承载边界采样的空 encoder"，但还缺少从 Metal 侧观察的手段（需要在 command buffer 完成后用
+  `MTLCounterSampleBuffer.resolveCounterRange` 在 CPU 侧再读一遍对比，而 `ResolveQueryData` 发生在录制期，
+  拿不到完成后的值）。**已知影响**：只有孤立时间戳（没有任何渲染/计算 pass 伴随）会踩到，正常游戏的
+  逐 pass 时间戳走的是 Render/Compute 的 pass 边界，本次实测都正确。
 
 ## M4 实测到的那条硬边界
 

@@ -2218,6 +2218,16 @@ public:
       if (heap->counter_sample_buffer_handle && list_current_encoder_type_ == EncoderType::Null) {
         if (!PreBlit())
           break;
+        /**
+        Measured on Apple M4, four variants, six runs each: an empty blit pass
+        whose only job is the boundary sample resolves as zero in roughly one run
+        out of three; putting any real command into that pass (a 4-byte fill, a
+        4-byte copy) makes it worse rather than better; sample buffer storage mode
+        (shared vs private) makes no difference. Hoisting the sample to the start
+        boundary is no better either. The throwaway pass therefore stays as it is
+        until the failure can be observed from the Metal side; see README
+        "已知缺陷".
+        */
       }
       EmitCounterSample(heap->counter_sample_buffer_handle, Index, true);
       ClosePassForCounterSample();

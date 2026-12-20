@@ -252,7 +252,7 @@ uv 渐变、以及 188 的灰：
 | 命令面 | 渲染通道（含 `ENDING_ACCESS_TYPE_DISCARD` → Metal `dontCare` 存储动作）、`ExecuteBundle` 真实拼接、粗粒度增强屏障、`ResolveSubresourceRegion` 区域拷贝、`WriteBufferImmediate`、`AtomicCopyBufferUINT*` |
 | 查询与调试 | 时间戳真实现（边界采样 + `resolveCounters`）、流水线统计解析链、PIX 调试标记端到端 |
 | 同步 | 多围栏等待 `SetEventOnMultipleFenceCompletion`（每围栏一个临时事件 + 桥接线程，支持 ALL/ANY） |
-| 新 API | 共享句柄（进程内快路径 + KMT/bootstrap 真跨进程）、PSO 缓存（内存库 + `MTLBinaryArchive` 磁盘归档 + 带环境指纹的库 blob） |
+| 新 API | 共享句柄（进程内快路径 + KMT/bootstrap 真跨进程）、PSO 缓存（内存库 + `MTLBinaryArchive` 磁盘归档 + 着色器翻译缓存 + 带环境指纹的库 blob） |
 | 构建 | arm64ec 交叉构建可从 CI 稳定产出 `d3d12.dll` |
 
 ## 怎么自测
@@ -272,6 +272,36 @@ wine dx12_render.exe
 
 `dx12_render` 的第一项检查就是 `D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, ...)`：
 如果在当前构建上这一步就失败，说明特性协商还没拔到位，任何标题都不会走到渲染。
+
+## 着色器翻译缓存（2026-12-20）
+
+创建 PSO 的开销分两半：DXBC/DXIL 到 metallib 的翻译（airconv，纯 CPU），以及 Metal 自己的
+pipeline 编译。`MTLBinaryArchive` 只覆盖后半段，因为它从 `newRenderPipelineState` 才开始工作；
+前半段以前每次启动都在重跑，一个上千 PSO 的标题就是进关卡时几十秒的空转。
+
+现在翻译结果按内容落盘：
+
+| 项 | 说明 |
+|---|---|
+| 位置 | `%LOCALAPPDATA%\dxmt\shader-cache\<sha1>.metallib`，`DXMT_D3D12_SHADER_CACHE` 可改目录，`=0` 关闭 |
+| 键 | 阶段标签 + 每个参与翻译的着色器字节码 + 整条参数链（根签名 blob、顶点布局、像素格式、采样掩码、`max_potential_tess_factor`、`strip_topology`…） |
+| 命中 | 直接 `newLibrary(cached_bytes)`，跳过 airconv；Metal 侧仍走归档 |
+| 失效 | 文件头带格式版本与 CRC32，截断/异构条目在加载时丢弃并重编译；Metal 工具链升级导致缓存字节不再可加载时同样回退重编译 |
+| 写入 | 先写 `.tmp` 再 `MoveFileEx` 替换，进程被杀也不会留下半个条目 |
+
+参数链的键是逐字段展开的（`ShaderCacheKey::chain`），不是把结构体字节整块哈希，所以结构体里的
+padding 不会让同一个 shader 产生两个条目。`strip_topology` 这类"同一个 shader 两种变体"的开关也在
+链里，两个变体各占一条。
+
+`ID3D12PipelineState::GetCachedBlob` 从 `E_FAIL` 改成返回本后端的内容键（`MPSO` 魔数 + 版本 +
+40 字节 sha1）。它不是"序列化的 pipeline"——本后端没有可序列化的每-PSO 状态——但引擎把 blob 存下来、
+下次通过 `CachedPSO` 传回来这条链路现在是通的，不会因为 `E_FAIL` 让引擎把整条 PSO 缓存关掉。
+别的驱动写的 blob 会被认出来并忽略，按描述重建。
+
+`MTLBinaryArchive` 也从"必须设 `DXMT_D3D12_PSO_CACHE`"改成默认开启，路径同上目录下的
+`d3d12-pso-archive.bin`；`DXMT_D3D12_PSO_CACHE=0` 关闭，设成别的值就是换路径。
+
+两个缓存的分工：翻译缓存让**换机器后的第一次**也快，归档让**同一台机器的第二次**快。
 
 ## 仍是桩，明确不支持
 
@@ -331,6 +361,7 @@ meson compile -C build
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
 | 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |
 | 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
+| 2026-12-20 | 着色器翻译缓存（`%LOCALAPPDATA%\dxmt\shader-cache`，键覆盖整条参数链，CRC32 + 版本校验，原子写入）；`GetCachedBlob` 返回内容键、`CachedPSO` 回放链路打通；`MTLBinaryArchive` 改为默认开启 |
 | 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC2/6H/7 字节往返、MRT、深度测试、sRGB 渲染目标（60 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
 
 ## 结论

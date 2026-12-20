@@ -20,6 +20,8 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
+#include "d3d12_shader_cache.hpp"
+#include "../d3d10/d3d10_blob.hpp"
 #include "dxmt_format.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
@@ -281,7 +283,15 @@ protected:
 
   WMT::Reference<WMT::RenderPipelineState> pso;
 
+  /// Content key handed out through `GetCachedBlob`.
+  std::string cached_blob_key_;
+
 public:
+  void
+  SetCachedBlobKey(std::string key) {
+    cached_blob_key_ = std::move(key);
+  }
+
   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
     IsComputePipelineState = FALSE;
@@ -507,7 +517,6 @@ public:
     HRESULT hr;
 
     SM50Shader shader_vs, shader_ps;
-    SM50Error sm50_err;
     auto metal = device_->GetMTLDevice();
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::Function> vs_func, ps_func;
@@ -558,17 +567,17 @@ public:
         vs_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ia_layout;
       }
 
-      SM50ShaderBitcode vs_bitcode;
-
-      if (SM50Compile(shader_vs, vs_args, "vs_main", &vs_bitcode, &sm50_err)) {
-        ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
+      /* The translation is the expensive half of creating a pipeline state, and
+         it is deterministic: the same bytecode and argument chain produce the
+         same metallib. Everything that reaches the converter goes into the key,
+         so a hit is indistinguishable from a fresh compile. */
+      ShaderCacheKey vs_key("vs");
+      vs_key.bytes(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength).chain(vs_args);
+      auto vs_lib = CompileShaderCached(device_, shader_vs, vs_args, "vs_main", vs_key, err);
+      if (!vs_lib) {
+        ERR("Failed to compile vs shader");
         return E_FAIL;
       }
-
-      SM50_COMPILED_BITCODE vs_bitcode_compiled;
-      SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
-      auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
-      auto vs_lib = metal.newLibrary(vs_data, err);
       vs_func = vs_lib.newFunction("vs_main");
     } else {
       ERR("no vertex shader");
@@ -621,15 +630,13 @@ public:
         ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
 
-      SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
-        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+      ShaderCacheKey ps_key("ps");
+      ps_key.bytes(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength).chain(ps_args);
+      auto ps_lib = CompileShaderCached(device_, shader_ps, ps_args, ps_name.c_str(), ps_key, err);
+      if (!ps_lib) {
+        ERR("Failed to compile ps shader");
         return E_FAIL;
       }
-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
-      auto ps_lib = metal.newLibrary(ps_data, err);
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
@@ -679,11 +686,29 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    // Only pipeline states created from a cached blob can return one; this
-    // backend never keeps the serialized form around.
-    if (blob)
-      *blob = nullptr;
-    return E_FAIL;
+    if (!blob)
+      return E_POINTER;
+    *blob = nullptr;
+    /* Nothing per-pipeline is serializable here: the compiled artifacts are
+       shared through ShaderCache and MTLBinaryArchive, keyed by content. The
+       blob therefore carries that content key. Callers that store it and pass
+       it back in `CachedPSO` keep their own cache machinery working instead of
+       seeing E_FAIL and disabling it for the rest of the session. */
+    if (cached_blob_key_.empty())
+      return E_FAIL;
+    const uint32_t key_length = (uint32_t)cached_blob_key_.size();
+    ID3D10Blob *out = nullptr;
+    HRESULT hr = CreateBlobFromMalloc(sizeof(CachedPipelineBlobHeader) + key_length, &out);
+    if (FAILED(hr))
+      return hr;
+    auto header = reinterpret_cast<CachedPipelineBlobHeader *>(out->GetBufferPointer());
+    header->magic = kCachedPipelineBlobMagic;
+    header->version = kCachedPipelineBlobVersion;
+    header->key_length = key_length;
+    header->reserved = 0;
+    memcpy(header + 1, cached_blob_key_.data(), key_length);
+    *blob = out;
+    return S_OK;
   }
 
   virtual WMT::DepthStencilState
@@ -759,7 +784,6 @@ public:
 
     HRESULT hr;
     SM50Shader shader_vs, shader_ps, shader_gs;
-    SM50Error sm50_err;
     auto metal = device_->GetMTLDevice();
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::Function> vsgs_func_strip, vsgs_func_nonstrip, gs_func_strip, gs_func_nonstrip, ps_func;
@@ -814,20 +838,21 @@ public:
 
         auto compile_vs = [&](bool strip) -> WMT::Reference<WMT::Function> {
           geometry.strip_topology = strip;
-          SM50ShaderBitcode vsgs_bitcode;
+          /* `strip_topology` sits in the chain, so the two variants land on
+             separate cache entries instead of overwriting each other. */
+          ShaderCacheKey key("vsgs");
+          key.bytes(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength)
+              .bytes(pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength)
+              .chain(reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&geometry));
 
-          if (SM50CompileGeometryPipelineVertex(
-                  shader_vs, shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "vsgs_main", &vsgs_bitcode,
-                  &sm50_err
-              )) {
-            ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+          auto vsgs_lib = CompileShaderPairCached(
+              device_, shader_vs, shader_gs, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&geometry),
+              "vsgs_main", SM50CompileGeometryPipelineVertex, key, err
+          );
+          if (!vsgs_lib) {
+            ERR("Failed to compile vsgs shader");
             return {};
           }
-
-          SM50_COMPILED_BITCODE vsgs_bitcode_compiled;
-          SM50GetCompiledBitcode(vsgs_bitcode, &vsgs_bitcode_compiled);
-          auto vsgs_data = WMT::MakeDispatchData(vsgs_bitcode_compiled.Data, vsgs_bitcode_compiled.Size);
-          auto vsgs_lib = metal.newLibrary(vsgs_data, err);
           return vsgs_lib.newFunction("vsgs_main");
         };
 
@@ -853,20 +878,19 @@ public:
         auto compile_gs = [&](bool strip) -> WMT::Reference<WMT::Function> {
           geometry.strip_topology = strip;
 
-          SM50ShaderBitcode gs_bitcode;
+          ShaderCacheKey key("gs");
+          key.bytes(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength)
+              .bytes(pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength)
+              .chain(reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&geometry));
 
-          if (SM50CompileGeometryPipelineGeometry(
-                  shader_vs, shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, "gs_main", &gs_bitcode,
-                  &sm50_err
-              )) {
-            ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+          auto gs_lib = CompileShaderPairCached(
+              device_, shader_vs, shader_gs, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&geometry),
+              "gs_main", SM50CompileGeometryPipelineGeometry, key, err
+          );
+          if (!gs_lib) {
+            ERR("Failed to compile gs shader");
             return {};
           }
-
-          SM50_COMPILED_BITCODE gs_bitcode_compiled;
-          SM50GetCompiledBitcode(gs_bitcode, &gs_bitcode_compiled);
-          auto gs_data = WMT::MakeDispatchData(gs_bitcode_compiled.Data, gs_bitcode_compiled.Size);
-          auto gs_lib = metal.newLibrary(gs_data, err);
           return gs_lib.newFunction("gs_main");
         };
 
@@ -924,15 +948,13 @@ public:
         ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
 
-      SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
-        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+      ShaderCacheKey ps_key("ps");
+      ps_key.bytes(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength).chain(ps_args);
+      auto ps_lib = CompileShaderCached(device_, shader_ps, ps_args, ps_name.c_str(), ps_key, err);
+      if (!ps_lib) {
+        ERR("Failed to compile ps shader");
         return E_FAIL;
       }
-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
-      auto ps_lib = metal.newLibrary(ps_data, err);
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
@@ -994,7 +1016,6 @@ public:
 
     HRESULT hr;
     SM50Shader shader_vs, shader_ps, shader_hs, shader_ds;
-    SM50Error sm50_err;
     auto metal = device_->GetMTLDevice();
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::Function> vshs_func, ds_func, ps_func;
@@ -1075,38 +1096,38 @@ public:
         pso_tess.max_potential_tess_factor = max_potential_factor;
 
         {
-          SM50ShaderBitcode vshs_bitcode;
+          /* max_potential_tess_factor is clamped per device and can be lowered
+             by configuration, so it is part of the key rather than assumed. */
+          ShaderCacheKey key("vshs");
+          key.bytes(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength)
+              .bytes(pDesc->HS.pShaderBytecode, pDesc->HS.BytecodeLength)
+              .chain(reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&pso_tess));
 
-          if (SM50CompileTessellationPipelineHull(
-                  shader_vs, shader_hs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&pso_tess, "vshs_main", &vshs_bitcode,
-                  &sm50_err
-              )) {
-            ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+          auto vshs_lib = CompileShaderPairCached(
+              device_, shader_vs, shader_hs, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&pso_tess),
+              "vshs_main", SM50CompileTessellationPipelineHull, key, err
+          );
+          if (!vshs_lib) {
+            ERR("Failed to compile vshs shader");
             return E_FAIL;
           }
-
-          SM50_COMPILED_BITCODE vshs_bitcode_compiled;
-          SM50GetCompiledBitcode(vshs_bitcode, &vshs_bitcode_compiled);
-          auto vshs_data = WMT::MakeDispatchData(vshs_bitcode_compiled.Data, vshs_bitcode_compiled.Size);
-          auto vshs_lib = metal.newLibrary(vshs_data, err);
           vshs_func = vshs_lib.newFunction("vshs_main");
         }
 
         {
-          SM50ShaderBitcode ds_bitcode;
-          if (SM50CompileTessellationPipelineDomain(
-                  shader_hs, shader_ds, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&pso_tess, "ds_main", &ds_bitcode,
-                  &sm50_err
-              )) {
-            ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
-            return E_FAIL;
-            ;
-          }
+          ShaderCacheKey key("ds");
+          key.bytes(pDesc->HS.pShaderBytecode, pDesc->HS.BytecodeLength)
+              .bytes(pDesc->DS.pShaderBytecode, pDesc->DS.BytecodeLength)
+              .chain(reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&pso_tess));
 
-          SM50_COMPILED_BITCODE ds_bitcode_compiled;
-          SM50GetCompiledBitcode(ds_bitcode, &ds_bitcode_compiled);
-          auto ds_data = WMT::MakeDispatchData(ds_bitcode_compiled.Data, ds_bitcode_compiled.Size);
-          auto ds_lib = metal.newLibrary(ds_data, err);
+          auto ds_lib = CompileShaderPairCached(
+              device_, shader_hs, shader_ds, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&pso_tess),
+              "ds_main", SM50CompileTessellationPipelineDomain, key, err
+          );
+          if (!ds_lib) {
+            ERR("Failed to compile ds shader");
+            return E_FAIL;
+          }
           ds_func = ds_lib.newFunction("ds_main");
         }
       }
@@ -1161,15 +1182,13 @@ public:
         ps_args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_ps;
       }
 
-      SM50ShaderBitcode ps_bitcode;
-      if (SM50Compile(shader_ps, ps_args, ps_name.c_str(), &ps_bitcode, &sm50_err)) {
+      ShaderCacheKey ps_key("ps");
+      ps_key.bytes(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength).chain(ps_args);
+      auto ps_lib = CompileShaderCached(device_, shader_ps, ps_args, ps_name.c_str(), ps_key, err);
+      if (!ps_lib) {
         ERR("Failed to compile ps shader");
         return E_FAIL;
       }
-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
-      auto ps_lib = metal.newLibrary(ps_data, err);
       ps_func = ps_lib.newFunction(ps_name.c_str());
     }
 
@@ -1203,11 +1222,62 @@ public:
   }
 };
 
+/**
+ * Everything in the description that changes the produced pipeline state: the
+ * five shader stages, the render target and depth formats, the sample setup and
+ * the root signature bytes. The path the description selects (plain, geometry or
+ * tessellation) is implied by which stages are present.
+ */
+static std::string
+GraphicsPipelineCacheKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+  ShaderCacheKey key("pso");
+  key.bytes(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength);
+  key.bytes(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
+  key.bytes(pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength);
+  key.bytes(pDesc->HS.pShaderBytecode, pDesc->HS.BytecodeLength);
+  key.bytes(pDesc->DS.pShaderBytecode, pDesc->DS.BytecodeLength);
+  key.u32(pDesc->SampleMask);
+  key.u32(pDesc->SampleDesc.Count);
+  key.u32((uint32_t)pDesc->DSVFormat);
+  key.u32(pDesc->NumRenderTargets);
+  for (UINT i = 0; i < pDesc->NumRenderTargets; i++)
+    key.u32((uint32_t)pDesc->RTVFormats[i]);
+  if (pDesc->pRootSignature) {
+    const void *blob = nullptr;
+    auto length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&blob);
+    key.bytes(blob, length);
+  }
+  return key.hex();
+}
+
+/**
+ * A pipeline state may arrive together with a blob an earlier run stored. Ours
+ * only carries a content key, so there is nothing to unpack: the shader cache
+ * does the work either way. A blob written by another driver is stale by
+ * definition and the description is trusted instead, which is what the spec
+ * allows and what keeps a title's own cache from aborting.
+ */
+static void
+NoteCachedPipelineBlob(const char *what, const D3D12_CACHED_PIPELINE_STATE &cached) {
+  if (!cached.pCachedBlob)
+    return;
+  if (IsOwnCachedPipelineBlob(cached.pCachedBlob, cached.CachedBlobSizeInBytes)) {
+    DEBUG(what, ": a blob written by this driver, shader cache will hit");
+    return;
+  }
+  static bool warned = false;
+  if (warned)
+    return;
+  warned = true;
+  WARN(what, ": cached pipeline blob comes from a different driver, rebuilding from the description");
+}
+
 HRESULT
 CreateGraphicsPipelineState(
     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
 ) {
   InitReturnPtr(ppPipelineState);
+  NoteCachedPipelineBlob("CreateGraphicsPipelineState", pDesc->CachedPSO);
   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
   if (pDesc->GS.pShaderBytecode)
     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));
@@ -1218,6 +1288,7 @@ CreateGraphicsPipelineState(
   HRESULT hr = pso->Initialize(pDesc);
   if (FAILED(hr))
     return hr;
+  pso->SetCachedBlobKey(GraphicsPipelineCacheKey(pDesc));
   return pso->QueryInterface(riid, ppPipelineState);
 };
 

@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
@@ -2732,11 +2733,28 @@ public:
 
   void
   InitPipelineArchive() {
-    const char *path = getenv("DXMT_D3D12_PSO_CACHE");
-    if (!path || !*path) {
-      DEBUG("D3D12 PSO archive: disabled (set DXMT_D3D12_PSO_CACHE to enable)");
-      return;
+    /* On by default: a title that creates thousands of pipeline states pays for
+       every one of them on the first run and none of them afterwards, and the
+       archive rejects itself when the GPU or OS build changes. `=0` turns it
+       off, any other value relocates the file. */
+    std::string path_storage;
+    if (const char *configured = getenv("DXMT_D3D12_PSO_CACHE"); configured && *configured) {
+      if (std::string_view(configured) == "0") {
+        DEBUG("D3D12 PSO archive: disabled by DXMT_D3D12_PSO_CACHE=0");
+        return;
+      }
+      path_storage = configured;
+    } else {
+      char local_app_data[MAX_PATH] = {};
+      DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", local_app_data, sizeof(local_app_data));
+      if (!length || length >= sizeof(local_app_data)) {
+        DEBUG("D3D12 PSO archive: disabled, no %LOCALAPPDATA% (set DXMT_D3D12_PSO_CACHE to enable)");
+        return;
+      }
+      CreateDirectoryA((std::string(local_app_data) + "\\dxmt").c_str(), nullptr);
+      path_storage = std::string(local_app_data) + "\\dxmt\\d3d12-pso-archive.bin";
     }
+    const char *path = path_storage.c_str();
 
     WMT::Reference<WMT::Error> err;
     pipeline_archive_ = GetMTLDevice().newBinaryArchive(path, err);

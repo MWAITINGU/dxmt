@@ -21,6 +21,8 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
+#include "d3d12_shader_cache.hpp"
+#include "../d3d10/d3d10_blob.hpp"
 #include "log/log.hpp"
 #include "DXBCParser/DXBCUtils.h"
 
@@ -30,7 +32,14 @@ class MTLD3D12ComputePipelineStateImpl : public MTLD3D12Pageable<MTLD3D12Compute
 
   MTL_SHADER_REFLECTION ref_cs;
 
+  std::string cached_blob_key_;
+
 public:
+  void
+  SetCachedBlobKey(std::string key) {
+    cached_blob_key_ = std::move(key);
+  }
+
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12ComputePipelineState>(pDevice) {
     IsComputePipelineState = 1;
   }
@@ -39,7 +48,6 @@ public:
   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
 
     SM50Shader shader_cs;
-    SM50Error sm50_err;
 
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
@@ -73,24 +81,23 @@ public:
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
 
-    SM50ShaderBitcode cs_bitcode;
-
-    if (SM50Compile(shader_cs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &cs_bitcode, &sm50_err)) {
-      ERR("Failed to compile cs shader: ", SM50GetErrorMessageString(sm50_err));
-      return E_FAIL;
-    }
-
-    SM50_COMPILED_BITCODE cs_bitcode_compiled;
-
-    SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
-
-    auto cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+    /* Keyed on the bytecode, the root signature and the common flags: a compute
+       shader's metallib depends on nothing else. */
+    ShaderCacheKey cs_key("cs");
+    cs_key.bytes(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength)
+        .chain(reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&common));
 
     auto metal = device_->GetMTLDevice();
 
     WMT::Reference<WMT::Error> err;
 
-    auto cs_lib = metal.newLibrary(cs_data, err);
+    auto cs_lib = CompileShaderCached(
+        device_, shader_cs, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&common), "cs_main", cs_key, err
+    );
+    if (!cs_lib) {
+      ERR("Failed to compile cs shader");
+      return E_FAIL;
+    }
 
     auto cs_func = cs_lib.newFunction("cs_main");
 
@@ -136,22 +143,74 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    // Only pipeline states created from a cached blob can return one; this
-    // backend never keeps the serialized form around.
-    if (blob)
-      *blob = nullptr;
-    return E_FAIL;
+    if (!blob)
+      return E_POINTER;
+    *blob = nullptr;
+    /* See the graphics path: the blob is a content key, not a serialized
+       pipeline. It exists so that callers keeping their own PSO cache are not
+       forced to disable it after an E_FAIL. */
+    if (cached_blob_key_.empty())
+      return E_FAIL;
+    const uint32_t key_length = (uint32_t)cached_blob_key_.size();
+    ID3D10Blob *out = nullptr;
+    HRESULT hr = CreateBlobFromMalloc(sizeof(CachedPipelineBlobHeader) + key_length, &out);
+    if (FAILED(hr))
+      return hr;
+    auto header = reinterpret_cast<CachedPipelineBlobHeader *>(out->GetBufferPointer());
+    header->magic = kCachedPipelineBlobMagic;
+    header->version = kCachedPipelineBlobVersion;
+    header->key_length = key_length;
+    header->reserved = 0;
+    memcpy(header + 1, cached_blob_key_.data(), key_length);
+    *blob = out;
+    return S_OK;
   }
 };
+
+/**
+ * A pipeline state may arrive together with a blob an earlier run stored. Ours
+ * only carries a content key, so there is nothing to unpack: the shader cache
+ * does the work either way. A blob written by another driver is stale by
+ * definition and the description is trusted instead, which is what the spec
+ * allows and what keeps a title's own cache from aborting.
+ */
+static void
+NoteCachedPipelineBlob(const char *what, const D3D12_CACHED_PIPELINE_STATE &cached) {
+  if (!cached.pCachedBlob)
+    return;
+  if (IsOwnCachedPipelineBlob(cached.pCachedBlob, cached.CachedBlobSizeInBytes)) {
+    DEBUG(what, ": a blob written by this driver, shader cache will hit");
+    return;
+  }
+  static bool warned = false;
+  if (warned)
+    return;
+  warned = true;
+  WARN(what, ": cached pipeline blob comes from a different driver, rebuilding from the description");
+}
 
 HRESULT
 CreateComputePipelineState(
     MTLD3D12Device *pDevice, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
 ) {
+  InitReturnPtr(ppPipelineState);
+  NoteCachedPipelineBlob("CreateComputePipelineState", pDesc->CachedPSO);
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   HRESULT hr = pso->Initialize(pDesc);
   if (FAILED(hr))
     return hr;
+
+  /* The same content key the shader cache used, so a blob written by one run
+     identifies the artifact the next run will look for. */
+  ShaderCacheKey key("cs-pso");
+  key.bytes(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength);
+  key.u32(pDesc->NodeMask);
+  if (pDesc->pRootSignature) {
+    const void *blob = nullptr;
+    auto length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&blob);
+    key.bytes(blob, length);
+  }
+  pso->SetCachedBlobKey(key.hex());
   return pso->QueryInterface(riid, ppPipelineState);
 };
 

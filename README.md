@@ -16,7 +16,7 @@
    - 改动涉及的翻译单元逐个用 mingw 编译通过
    - `src/dxmt/dxmt_command.metal` 用 `xcrun metal` 编译通过
    
-   **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
+   **仍然没有任何真实游戏在本分支上运行过**。仓内自带的三个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
    1 失败（仅 timestamp 偶发读到 0，见"已知缺陷"；该用例通过时是 11/11），
    `dx12_render` 的十二项画面/绕序/纹理断言全部通过，
@@ -71,6 +71,15 @@
   ok  the sampled texture shows its second tint (3346 px)
   ok  both checker tints cover a similar area (0.99)
 ```
+
+实跑读回的那一帧（512×512，`dx12_render.exe` 自己导出的 PPM 转 PNG，未做二次 gamma）：
+
+![dx12_render：DX12 后端在本机渲染出的一帧](docs/images/dx12_render.png)
+
+画面内容与上面的断言一一对应：中间是受光球体（左上方高光，最亮 0.993），下面是正交网格地面，
+左侧两组绿/品红 billboard 是绕序探针（绿=顺时针正面，品红=逆时针背面；右边一对开背面剔除后
+品红消失），右下是采样蓝黄棋盘的 quad。没有阴影、没有后处理——这一帧只证明"顶点/像素管线、
+深度、剔除、纹理、采样器在 Metal 上跑通了"，不证明任何画质。
 
 最后四项是本轮新加的**纹理 / 采样器**用例：一张 8×8 的蓝黄棋盘纹理经 upload buffer +
 `CopyTextureRegion`（`RowPitch = 256`）填入 default 堆纹理，转 `PIXEL_SHADER_RESOURCE` 后由一个
@@ -138,7 +147,13 @@
 
 跑完还会写出 `dx12_caps2.ppm`：把 BC 压缩纹理那张、深度那张、MRT 的 target 1、以及 sRGB 那张
 拼成 2×2，一眼能看出四块 BC quad（红|蓝、红|蓝、暗红|更暗、橙|绿）、深度图（蓝底 + 中间红方块）、
-uv 渐变、以及 188 的灰。
+uv 渐变、以及 188 的灰：
+
+![dx12_caps2：四张目标拼成的 2×2](docs/images/dx12_caps2.png)
+
+左上格是四块 BC quad（BC1 红|蓝、BC3 红|蓝、BC4 暗红|更暗、BC5 橙|绿），右上格是深度图
+（蓝底 + 中间的红方块，深蓝就是被近处挡住的远处 quad），左下格是 MRT target 1 的 uv 渐变，
+右下格是 sRGB 目标写 0.5 线性后落在 188 的那片灰。
 
 它分别钉住：
 

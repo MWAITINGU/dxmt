@@ -16,13 +16,74 @@
    - 改动涉及的翻译单元逐个用 mingw 编译通过
    - `src/dxmt/dxmt_command.metal` 用 `xcrun metal` 编译通过
    
-   **没有任何真实游戏在本分支上运行过**；仓内自带的 `dx12_smoke` / `dx12_render` 两个无窗口测试
-   也尚未在本分支上跑通过，因此运行时正确性、性能、稳定性仍然全部未知。
+   **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
+   （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
+   1 失败（仅 timestamp 偶发读到 0），`dx12_render` 的四项画面断言全部通过。
+   除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
 
 另外，本仓库 `AGENTS.md` 规定不得用 AI 生成代码向上游提交贡献。**本分支的改动不会以 PR 形式推给上游**，
 它的价值是作为设计参考由维护者人工判断（技术结论整理在 `docs/D3D12_ROADMAP.md`）。
+
+## 本地实测结果（Apple M4，Wine 11.2，arm64ec）
+
+不再依赖 GitHub Actions（该仓库的 Actions 被禁用，`workflow dispatch` 返回 422），
+改用本机交叉构建：`toolchains/llvm-mingw`（clang 23）+ `toolchains/wine`（11.2）+ meson
+`--cross-file build-arm64ec.txt`，`meson compile -C build` 200/200 目标通过。
+
+`dx12_smoke.exe`（接口/能力/命令路径用例）：
+
+| 用例组 | 结果 |
+|---|---|
+| device_interfaces / feature_support / rootsig / descriptor heaps | 通过 |
+| pipeline_library（含 PS 根签名链接） | 通过 |
+| bundle（含 Clear 重放、先设 RT 再录制） | 通过 |
+| shared_handle / shared_by_name（name 导出 + 进程内句柄表） | 通过 |
+| queries / timestamps | 偶发失败：首次采样读回 0（3 次里 1 次） |
+
+`dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾）：
+
+```
+-- render stats --------------------------------------------------
+  draw calls                : 2 (sphere 4096 tris, ground 2 tris)
+  coverage (non-background): 66.6%
+  mean luma                 : 0.2610
+  min / max luma            : 0.0594 / 0.9926
+  sphere band left / right  : 0.2685 / 0.1518
+-----------------------------------------------------------------
+  ok  geometry covered the frame (66.6%)
+  ok  a specular highlight exists (max luma 0.993)
+  ok  the light comes from the left (0.268 vs 0.152)
+  ok  the frame is neither black nor blown out (0.2610)
+```
+
+这一轮里被实跑暴露并修掉的缺陷：
+
+1. **null 根签名被当成 RTS0**：`pDesc->pRootSignature == nullptr` 时把 shader 自身的 DXBC 当根签名
+   喂给 airconv，触发 `invalid root signature blob` 断言。改为只有 shader 真的内嵌 `[RootSignature]`
+   时才链 rootsig 数据项（图形与计算两条路径都改）。
+2. **bundle 里的 Clear 被丢掉**：`ExecuteBundle` 只处理 Render/Compute/Blit 三类 pass，Clear 落到
+   `skipped`；而且外层循环遍历的 `encoder_lists_` 只存 Null 链表头，真实 pass 挂在 `head.next` 链上，
+   所以拼接从来没生效过。改为双层链表遍历并补 `EncoderType::Clear` 分支。
+3. **共享纹理不可共享**：`InitializeSharedAllocation` 分配的是普通纹理（mach port 恒为 0），
+   且 Metal 只共享 private 存储的纹理。补 `Shared` + `CpuInvisible` 标志，并在 `D3DKMTShareObjects`
+   不可用时回落到按名字导出 + 进程内句柄表；同时修掉 `d3d12_device.cpp` 里共享句柄编解码的位宽不匹配
+   （magic 的 bit44 与 48 位掩码冲突，导致所有句柄都解析失败）。
+4. **测试侧**：`line` 是编译器关键字；`SV_IsFrontFace` 会触发 `to_air_interpolation` 断言（见下节缺陷）。
+
+## 已知缺陷（实测暴露，尚未修）
+
+- **同一描述符堆内重新绑定根描述符表到非零偏移无效。** 两个 draw 各自 `SetGraphicsRootDescriptorTable(0, base)`
+  与 `(0, base + 32)` 时，第二个 draw 读到的仍是第一个槽位的内容。用绿色材质标记地面可以复现：
+  地面完全不可见；把两次 draw 都指向 `base` 则一切正常。这是真实游戏必然会踩到的路径（一个堆里放多个 CBV）。
+  当前 `dx12_render` 用顶点属性携带材质绕开了它，缺陷本身保留待修。
+- **`SV_IsFrontFace` 在像素着色器里不可用**：读它会触发 `Assertion failed: Unexpected D3D10_SB_INTERPOLATION_MODE`
+  （`src/airconv/dxbc_signature.cpp:47`）。测试改用 `dot(N, V)` 翻法线做双面光照。
+- **`D3DCompile` 失败路径会崩**：编译出错后紧跟 `libc++abi: Pure virtual function called!`，
+  错误信息能打印出来但进程随后退出。
+- **首个 timestamp 采样偶发为 0**：`EndQuery(TIMESTAMP)` 在无 pass 时把采样塞进 `pending_counter_samples_`，
+  修过一轮后连续三次里仍有一次读到 0。
 
 ## M4 实测到的那条硬边界
 

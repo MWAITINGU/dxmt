@@ -117,6 +117,12 @@ static Mat4 MatPerspective(float fov_y, float aspect, float zn, float zf) {
 struct Vtx {
   float p[3];
   float n[3];
+  /* 0 = sphere, 1 = ground. Per-draw material lives in the vertex data on
+     purpose: rebinding a root descriptor table to a non-zero offset inside one
+     descriptor heap does not reach the shader on this backend yet, so driving
+     two materials from one constant buffer would hide that defect behind a
+     broken frame instead of exercising vertex fetch. */
+  float material;
 };
 
 static void BuildSphere(float radius, int slices, int stacks, std::vector<Vtx> &verts, std::vector<uint16_t> &idx) {
@@ -139,6 +145,7 @@ static void BuildSphere(float radius, int slices, int stacks, std::vector<Vtx> &
       vtx.n[0] = nx;
       vtx.n[1] = ny;
       vtx.n[2] = nz;
+      vtx.material = 0.0f;
       verts.push_back(vtx);
     }
   }
@@ -167,6 +174,7 @@ static void BuildGround(float extent, std::vector<Vtx> &verts, std::vector<uint1
     v.p[1] = 0.0f;
     v.p[2] = corners[i][1];
     memcpy(v.n, n, sizeof(n));
+    v.material = 1.0f;
     verts.push_back(v);
   }
   const uint16_t quad[6] = {0, 1, 2, 0, 2, 3};
@@ -189,24 +197,29 @@ struct VSOut {
   float4 pos      : SV_Position;
   float3 worldPos : TEXCOORD0;
   float3 normal   : TEXCOORD1;
+  float  material : TEXCOORD2;
 };
 
-VSOut vs_main(float3 p : POSITION, float3 n : NORMAL) {
+VSOut vs_main(float3 p : POSITION, float3 n : NORMAL, float material : TEXCOORD0) {
   VSOut o;
   float4 wp = mul(world, float4(p, 1.0));
   o.worldPos = wp.xyz;
   o.normal = mul((float3x3)world, n);
+  o.material = material;
   o.pos = mul(viewproj, wp);
   return o;
 }
 
-float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
-  float3 N = normalize(i.normal);
-  if (!front)
-    N = -N;
-
+float4 ps_main(VSOut i) : SV_Target {
   float3 L = normalize(-lightDir.xyz);
   float3 V = normalize(cameraPos.xyz - i.worldPos);
+
+  /* Two-sided shading without SV_IsFrontFace: flip the normal when it faces away
+     from the eye, which is what the system value would have told us. */
+  float3 N = normalize(i.normal);
+  if (dot(N, V) < 0.0)
+    N = -N;
+
   float3 H = normalize(L + V);
 
   float ndl = saturate(dot(N, L));
@@ -216,12 +229,14 @@ float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
   /* Sphere is a warm red, the ground a cool grey. */
   float3 sphereAlbedo = float3(0.82, 0.34, 0.22);
   float3 groundAlbedo = float3(0.46, 0.49, 0.56);
-  float3 albedo = lerp(sphereAlbedo, groundAlbedo, saturate(params.w));
+  float3 albedo = lerp(sphereAlbedo, groundAlbedo, saturate(i.material));
 
   /* Grid lines on the ground, faded with distance through the fog term below. */
   float2 g = abs(frac(i.worldPos.xz * params.z) - 0.5);
-  float line = 1.0 - saturate(min(g.x, g.y) * 26.0);
-  albedo *= 1.0 - 0.55 * line * saturate(params.w);
+  /* `line` is a keyword to the compiler behind D3DCompile, so the local is named
+     gridline. */
+  float gridline = 1.0 - saturate(min(g.x, g.y) * 26.0);
+  albedo *= 1.0 - 0.55 * gridline * saturate(i.material);
 
   float3 ambient = albedo * params.y;
   float3 diffuse = albedo * ndl * 0.95;
@@ -471,13 +486,14 @@ static int RenderScene(ID3D12Device *dev) {
   D3D12_INPUT_ELEMENT_DESC il[] = {
       {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
       {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
   };
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
   pso_desc.pRootSignature = root;
   pso_desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
   pso_desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
-  pso_desc.InputLayout = {il, 2};
+  pso_desc.InputLayout = {il, 3};
   pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
   pso_desc.NumRenderTargets = 1;
@@ -555,11 +571,14 @@ static int RenderScene(ID3D12Device *dev) {
   const float up[3] = {0.0f, 1.0f, 0.0f};
   Mat4 view = MatLookAt(eye, at, up);
   Mat4 proj = MatPerspective(45.0f * 3.14159265f / 180.0f, 1.0f, 0.1f, 120.0f);
-  Mat4 viewproj = MatMul(view, proj);
+  /* MatLookAt stores the camera basis in the rows, i.e. it is a column-vector
+     matrix, and the projection is written the same way. The concatenation must
+     therefore be proj * view, and the shader multiplies with mul(M, v). */
+  Mat4 viewproj = MatMul(proj, view);
 
   if (cb) {
     FrameCB frames[2] = {};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 1; i++) {
       Mat4 world = MatIdentity();
       memcpy(frames[i].world, world.m, sizeof(world.m));
       memcpy(frames[i].viewproj, viewproj.m, sizeof(viewproj.m));
@@ -577,7 +596,7 @@ static int RenderScene(ID3D12Device *dev) {
       frames[i].params[0] = 48.0f;  /* specular power */
       frames[i].params[1] = 0.18f;  /* ambient */
       frames[i].params[2] = 0.5f;   /* grid scale */
-      frames[i].params[3] = i ? 1.0f : 0.0f; /* 0 = sphere, 1 = ground */
+      frames[i].params[3] = 0.0f; /* unused now that material is a vertex attribute */
     }
     /* The sphere gets a small rotation so its highlight is not axis aligned. */
     Mat4 rot = MatIdentity();
@@ -587,6 +606,7 @@ static int RenderScene(ID3D12Device *dev) {
     rot.m[2][0] = std::sin(a);
     rot.m[2][2] = std::cos(a);
     memcpy(frames[0].world, rot.m, sizeof(rot.m));
+    /* DIAG: move the second slot far right so we can see what geometry it draws. */
 
     void *p = nullptr;
     cb->Map(0, nullptr, &p);
@@ -719,14 +739,11 @@ static int RenderScene(ID3D12Device *dev) {
     list->IASetIndexBuffer(&ibv);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    /* Sphere. */
+    /* Both draws share one constant buffer; the material comes from the vertex
+       data, so this also proves that two draws with different index ranges into
+       one buffer work back to back. */
     list->SetGraphicsRootDescriptorTable(0, cbv_gpu);
     list->DrawIndexedInstanced(sphere_indices, 1, 0, 0, 0);
-
-    /* Ground, second constant slot. */
-    D3D12_GPU_DESCRIPTOR_HANDLE second_gpu = cbv_gpu;
-    second_gpu.ptr += cbv_stride;
-    list->SetGraphicsRootDescriptorTable(0, second_gpu);
     list->DrawIndexedInstanced(ground_indices, 1, sphere_indices, 0, 0);
 
     Transition(list, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);

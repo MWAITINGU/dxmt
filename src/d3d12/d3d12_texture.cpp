@@ -286,8 +286,11 @@ private:
     }
 
     /* The allocation must be a shareable Metal texture, otherwise it carries no
-     * mach port and there is nothing for the importing side to open. */
+     * mach port and there is nothing for the importing side to open. Metal only
+     * shares private textures (storageModeShared makes newSharedTextureWithDescriptor
+     * return nil), so force both flags. */
     flags.set(TextureAllocationFlag::Shared);
+    flags.set(TextureAllocationFlag::CpuInvisible);
     texture->rename(texture->allocate(flags));
     auto allocation = texture->current();
     const mach_port_t mach_port = allocation->machPort;

@@ -1675,7 +1675,14 @@ public:
     }
 
     unsigned spliced = 0, skipped = 0;
-    for (auto &pass : bundle->allocator_->encoder_lists_) {
+    /**
+    Passes hang off each header in encoder_lists_ as a linked list, so the list
+    has to be walked node by node: iterating the headers alone would only visit
+    their Null placeholders and splice nothing at all.
+    */
+    for (auto &head : bundle->allocator_->encoder_lists_) {
+      for (EncoderData *node = head.next; node; node = node->next) {
+        auto &pass = *node;
       if (pass.type == EncoderType::Render) {
         /**
         Bundles inherit the caller's render targets, so splice into the caller's
@@ -1739,6 +1746,7 @@ public:
         // A blit pass inside a bundle would have to be replayed between draws;
         // the blit encoder is separate and cannot be interleaved here.
         skipped++;
+      }
       }
     }
 

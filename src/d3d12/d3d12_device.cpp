@@ -42,7 +42,11 @@ namespace dxmt {
 namespace {
 
 constexpr uint64_t kSharedHandleMagic = 0xD3D1200000000000ull;
-constexpr uint64_t kSharedHandleTokenMask = 0x0000FFFFFFFFFFFFull;
+constexpr uint64_t kSharedHandleTokenMask = 0x00000FFFFFFFFFFFull;
+/* The magic occupies 20 bits above the token, so the tag check has to mask with
+ * 20 bits as well; masking with only the token's complement made every handle
+ * fail to decode and fall through to the KMT path. */
+constexpr uint64_t kSharedHandleTagMask = 0xFFFFF00000000000ull;
 
 HANDLE
 SharedHandleFromToken(uint64_t token) {
@@ -52,7 +56,7 @@ SharedHandleFromToken(uint64_t token) {
 bool
 TokenFromSharedHandle(HANDLE handle, uint64_t &token) {
   auto raw = (uint64_t)(uintptr_t)handle;
-  if ((raw & ~kSharedHandleTokenMask) != kSharedHandleMagic)
+  if ((raw & kSharedHandleTagMask) != kSharedHandleMagic)
     return false;
   token = raw & kSharedHandleTokenMask;
   return token != 0;
@@ -1570,12 +1574,19 @@ public:
       }
 
       D3DKMT_HANDLE kmt_object = resource->shared_global_;
-      if (D3DKMTShareObjects(1, &kmt_object, &object_attributes, access, handle)) {
-        ERR("CreateSharedHandle: D3DKMTShareObjects failed");
-        return E_FAIL;
+      if (!D3DKMTShareObjects(1, &kmt_object, &object_attributes, access, handle)) {
+        WriteSharedRecord(name, resource);
+        return S_OK;
       }
-      WriteSharedRecord(name, resource);
-      return S_OK;
+      /**
+      Wine exposes no schannel object for a Metal allocation, so on macOS the KMT
+      route fails even though the resource itself is perfectly shareable. Fall
+      through to the in-process table: the mach port registered in the bootstrap
+      server plus the by-name record is what actually carries the resource to
+      another process, and this handle only has to resolve in this one.
+      */
+      WARN("CreateSharedHandle: D3DKMTShareObjects unavailable, using the name-based export");
+      *handle = nullptr;
     }
 
     auto entry = Com<ID3D12DeviceChild>::queryFrom(object);

@@ -43,6 +43,13 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
     return air::Interpolation::center_perspective;
   case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE:
     return air::Interpolation::center_no_perspective;
+  case D3D10_SB_INTERPOLATION_UNDEFINED:
+    /**
+    A declaration may leave the interpolation mode unset, which D3DC treats as
+    perspective-correct. Asserting here aborted the whole shader; fall back to
+    what the hardware does instead.
+    */
+    return air::Interpolation::center_perspective;
   default:
     assert(0 && "Unexpected D3D10_SB_INTERPOLATION_MODE");
   }
@@ -426,16 +433,18 @@ void handle_signature_ps(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_InputPSDeclSIV.Name;
-    [[maybe_unused]] auto interpolation =
-      to_air_interpolation(Inst.m_InputPSDeclSGV.InterpolationMode);
+    /**
+    A system value is not interpolated at all, so its declared interpolation mode
+    carries no information and is frequently left undefined by the compiler. It
+    must not be routed through to_air_interpolation(): doing so asserted on
+    SV_IsFrontFace and killed every pixel shader that read it.
+    */
     uint32_t assigned_index;
     switch (siv) {
     case microsoft::D3D10_SB_NAME_IS_FRONT_FACE:
-      assert(interpolation == Interpolation::flat);
       assigned_index = func_signature.DefineInput(InputFrontFacing{});
       break;
     case microsoft::D3D10_SB_NAME_SAMPLE_INDEX:
-      assert(interpolation == Interpolation::flat);
       assigned_index = func_signature.DefineInput(InputSampleIndex{});
       break;
     case microsoft::D3D10_SB_NAME_PRIMITIVE_ID:

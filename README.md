@@ -18,7 +18,7 @@
    
    **仍然没有任何真实游戏在本分支上运行过**。仓内自带的两个无窗口测试已经在本机
    （Apple M4 + Wine 11.2 + arm64ec）实跑，结果见下节"本地实测结果"：`dx12_smoke` 10 通过 /
-   1 失败（仅 timestamp 偶发读到 0），`dx12_render` 的四项画面断言全部通过。
+   1 失败（仅 timestamp 偶发读到 0），`dx12_render` 的八项画面/绕序断言全部通过。
    除此之外的运行时正确性、性能、稳定性仍然未知。
    本文档中的"已实现"只表示代码路径存在且能编译链接，不表示它在真实应用里表现正确。
 3. **仅个人测试，非商用。** 不用于商业分发或商业产品；许可证与免责声明见 `docs/LOCAL-EXPERIMENT-NOTICE.md`。
@@ -42,21 +42,34 @@
 | shared_handle / shared_by_name（name 导出 + 进程内句柄表） | 通过 |
 | queries / timestamps | 偶发失败：首次采样读回 0（3 次里 1 次） |
 
-`dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾）：
+`dx12_render.exe`（纯 DX12 微型渲染器：球 + 地面网格 + 方向光 + 高光 + 距离雾 + 绕序探针）：
 
 ```
 -- render stats --------------------------------------------------
-  draw calls                : 2 (sphere 4096 tris, ground 2 tris)
-  coverage (non-background): 66.6%
-  mean luma                 : 0.2610
+  draw calls                : 6 (sphere 4096 tris, ground 2 tris, 4 winding probes)
+  coverage (non-background): 56.7%
+  mean luma                 : 0.2409
   min / max luma            : 0.0594 / 0.9926
-  sphere band left / right  : 0.2685 / 0.1518
+  sphere band left / right  : 0.2712 / 0.1888
+  winding probes (cull off) : front 1319 px, back 1508 px
+  winding probes (cull back): front 2487 px, back 0 px
 -----------------------------------------------------------------
-  ok  geometry covered the frame (66.6%)
+  ok  geometry covered the frame (56.7%)
   ok  a specular highlight exists (max luma 0.993)
-  ok  the light comes from the left (0.268 vs 0.152)
-  ok  the frame is neither black nor blown out (0.2610)
+  ok  the light comes from the left (0.271 vs 0.189)
+  ok  the frame is neither black nor blown out (0.2409)
+  ok  SV_IsFrontFace reports the clockwise quad as front (1319 px)
+  ok  SV_IsFrontFace reports the counter-clockwise quad as back (1508 px)
+  ok  a front-facing triangle survives CULL_MODE_BACK (2487 px)
+  ok  a back-facing triangle is removed by CULL_MODE_BACK (0 px)
 ```
+
+后半段四项是新加的**绕序 / 剔除探针**：画面里放四块面向相机的 billboard，顺时针绕序
+（D3D12 默认 `FrontCounterClockwise = FALSE` 下的正面）涂纯绿、逆时针涂纯品红；左边一对用
+`CULL_MODE_NONE` 画，右边一对换成 `CULL_MODE_BACK` 的第二个 PSO 画。读回后统计像素：
+不剔除时绿/品红都出现（`SV_IsFrontFace` 能区分两种绕序），开背面剔除后只剩绿色
+（品红 0 像素，说明被剔除的确实是背面而不是正面）。这一条同时把"剔除方向是否反了"钉死了
+——真实游戏的剔除全开，方向反了会整块画面消失。
 
 这一轮里被实跑暴露并修掉的缺陷：
 
@@ -70,16 +83,28 @@
    且 Metal 只共享 private 存储的纹理。补 `Shared` + `CpuInvisible` 标志，并在 `D3DKMTShareObjects`
    不可用时回落到按名字导出 + 进程内句柄表；同时修掉 `d3d12_device.cpp` 里共享句柄编解码的位宽不匹配
    （magic 的 bit44 与 48 位掩码冲突，导致所有句柄都解析失败）。
-4. **测试侧**：`line` 是编译器关键字；`SV_IsFrontFace` 会触发 `to_air_interpolation` 断言（见下节缺陷）。
+4. **`SV_IsFrontFace` 在像素着色器里一读就断言**：`DCL_INPUT_PS_SGV` 分支无条件把系统值的
+   `InterpolationMode` 喂给 `to_air_interpolation`，而编译器给 `SV_IsFrontFace` 填的常常是
+   `D3D10_SB_INTERPOLATION_UNDEFINED`，落进 `default: assert(0)`，整个像素着色器无法编译。
+   系统值本来就不参与插值，改为不查插值模式（`InputFrontFacing` / `InputSampleIndex` 直接定义）；
+   顺带让 `D3D10_SB_INTERPOLATION_UNDEFINED` 回落到 `center_perspective`（D3DC 对未设置模式的
+   约定）而不是断言。DXIL 路径本来就没这个问题。
+5. **测试侧**：`line` 是编译器关键字。另外第一次给地面叠 `SV_IsFrontFace` 双面光照时地面整块变暗，
+   原因是测试几何本身：地面四边形按默认绕序算出来是**背面**（`front == false` → 法线取反 → 只吃环境光）。
+   把四边形绕序改成顺时针正面后画面恢复。这条不是后端缺陷，但它顺带解释了上一轮"地面变暗"的现象。
+
+## 已澄清的"疑似缺陷"（实验证伪，勿再据此改代码）
+
+- **"同一描述符堆内把根描述符表重绑到非零偏移不生效"——结论错误，已证伪。** 当时看到第二个 draw
+  读到第一个槽位的内容，把它记成了后端缺陷。后续二分证明：后端是对的，错在测试自己的
+  `struct FrameCB` 只有 176 字节，而第二个 CBV 是按 256 字节步长创建的，`memcpy` 把第二条记录
+  写在 +176，于是第二次 draw 拿到的是一个错位/越界的 CBV。决定性实验是让两个 CBV 指向**同一个**
+  VA（仍分 `base` 与 `base + 32` 两张表）→ 画面立刻完整。修法是把 `FrameCB` 声明成
+  `alignas(256)` 并按 256 字节步长放记录。**根描述符表偏移路径本来就是好的**，一个堆里放多个 CBV
+  是已验证可用的。
 
 ## 已知缺陷（实测暴露，尚未修）
 
-- **同一描述符堆内重新绑定根描述符表到非零偏移无效。** 两个 draw 各自 `SetGraphicsRootDescriptorTable(0, base)`
-  与 `(0, base + 32)` 时，第二个 draw 读到的仍是第一个槽位的内容。用绿色材质标记地面可以复现：
-  地面完全不可见；把两次 draw 都指向 `base` 则一切正常。这是真实游戏必然会踩到的路径（一个堆里放多个 CBV）。
-  当前 `dx12_render` 用顶点属性携带材质绕开了它，缺陷本身保留待修。
-- **`SV_IsFrontFace` 在像素着色器里不可用**：读它会触发 `Assertion failed: Unexpected D3D10_SB_INTERPOLATION_MODE`
-  （`src/airconv/dxbc_signature.cpp:47`）。测试改用 `dot(N, V)` 翻法线做双面光照。
 - **`D3DCompile` 失败路径会崩**：编译出错后紧跟 `libc++abi: Pure virtual function called!`，
   错误信息能打印出来但进程随后退出。
 - **首个 timestamp 采样偶发为 0**：`EndQuery(TIMESTAMP)` 在无 pass 时把采样塞进 `pending_counter_samples_`，
@@ -194,6 +219,7 @@ meson compile -C build
 | 2026-12-19 | 计数器采样改为按能力分支（Apple 用 pass 边界 + 强制拆 pass，render 用分阶段索引）；共享句柄与内存内 PSO 库；`BeginRenderPass` 的 DISCARD 落成 Metal `dontCare`；多围栏等待真实现 |
 | 2026-12-19 | 时间戳/流水线统计查询真实现、`ExecuteBundle` 真实拼接、粗粒度增强屏障、PIX 调试标记端到端 |
 | 2026-12-19 | 接口面到 Device10 / CL7、38 项特性查询、创建入口补齐、格式查询走真实 Metal 格式表、arm64ec CI 可产出 |
+| 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
 
 ## 结论
 

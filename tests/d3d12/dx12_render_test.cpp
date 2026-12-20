@@ -117,12 +117,6 @@ static Mat4 MatPerspective(float fov_y, float aspect, float zn, float zf) {
 struct Vtx {
   float p[3];
   float n[3];
-  /* 0 = sphere, 1 = ground. Per-draw material lives in the vertex data on
-     purpose: rebinding a root descriptor table to a non-zero offset inside one
-     descriptor heap does not reach the shader on this backend yet, so driving
-     two materials from one constant buffer would hide that defect behind a
-     broken frame instead of exercising vertex fetch. */
-  float material;
 };
 
 static void BuildSphere(float radius, int slices, int stacks, std::vector<Vtx> &verts, std::vector<uint16_t> &idx) {
@@ -145,7 +139,6 @@ static void BuildSphere(float radius, int slices, int stacks, std::vector<Vtx> &
       vtx.n[0] = nx;
       vtx.n[1] = ny;
       vtx.n[2] = nz;
-      vtx.material = 0.0f;
       verts.push_back(vtx);
     }
   }
@@ -164,7 +157,11 @@ static void BuildSphere(float radius, int slices, int stacks, std::vector<Vtx> &
   }
 }
 
-static void BuildGround(float extent, std::vector<Vtx> &verts, std::vector<uint16_t> &idx) {
+/* D3D12 defaults to FrontCounterClockwise = FALSE, i.e. a triangle whose vertices
+ * appear clockwise on the render target (with y pointing down, as D3D's window
+ * coordinates do) is front-facing. This quad is written so that the default
+ * winding makes it front-facing; flip `clockwise` to get the opposite. */
+static void BuildGround(float extent, bool clockwise, std::vector<Vtx> &verts, std::vector<uint16_t> &idx) {
   const uint16_t base = (uint16_t)verts.size();
   const float n[3] = {0.0f, 1.0f, 0.0f};
   const float corners[4][2] = {{-extent, extent}, {extent, extent}, {extent, -extent}, {-extent, -extent}};
@@ -174,10 +171,33 @@ static void BuildGround(float extent, std::vector<Vtx> &verts, std::vector<uint1
     v.p[1] = 0.0f;
     v.p[2] = corners[i][1];
     memcpy(v.n, n, sizeof(n));
-    v.material = 1.0f;
     verts.push_back(v);
   }
-  const uint16_t quad[6] = {0, 1, 2, 0, 2, 3};
+  const uint16_t ccw[6] = {0, 1, 2, 0, 2, 3};
+  const uint16_t cw[6] = {0, 2, 1, 0, 3, 2};
+  const uint16_t *quad = clockwise ? cw : ccw;
+  for (int i = 0; i < 6; i++)
+    idx.push_back((uint16_t)(base + quad[i]));
+}
+
+/* A camera-facing quad used to observe winding: vertex order 0,1,2 walks
+ * bottom-left -> bottom-right -> top-right, which is counter-clockwise on a
+ * y-down render target and therefore *back*-facing by D3D's default rule. */
+static void BuildBillboard(float cx, float cy, float cz, float half, bool clockwise,
+                           std::vector<Vtx> &verts, std::vector<uint16_t> &idx) {
+  const uint16_t base = (uint16_t)verts.size();
+  const float corners[4][2] = {{-half, -half}, {half, -half}, {half, half}, {-half, half}};
+  for (int i = 0; i < 4; i++) {
+    Vtx v = {};
+    v.p[0] = cx + corners[i][0];
+    v.p[1] = cy + corners[i][1];
+    v.p[2] = cz;
+    v.n[2] = -1.0f;
+    verts.push_back(v);
+  }
+  const uint16_t ccw[6] = {0, 1, 2, 0, 2, 3};
+  const uint16_t cw[6] = {0, 2, 1, 0, 3, 2};
+  const uint16_t *quad = clockwise ? cw : ccw;
   for (int i = 0; i < 6; i++)
     idx.push_back((uint16_t)(base + quad[i]));
 }
@@ -197,27 +217,31 @@ struct VSOut {
   float4 pos      : SV_Position;
   float3 worldPos : TEXCOORD0;
   float3 normal   : TEXCOORD1;
-  float  material : TEXCOORD2;
 };
 
-VSOut vs_main(float3 p : POSITION, float3 n : NORMAL, float material : TEXCOORD0) {
+VSOut vs_main(float3 p : POSITION, float3 n : NORMAL) {
   VSOut o;
   float4 wp = mul(world, float4(p, 1.0));
   o.worldPos = wp.xyz;
   o.normal = mul((float3x3)world, n);
-  o.material = material;
   o.pos = mul(viewproj, wp);
   return o;
 }
 
-float4 ps_main(VSOut i) : SV_Target {
+float4 ps_main(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+  /* Winding probe: green for a front-facing triangle, magenta for a back-facing
+     one. Deliberately unlit so the answer is unambiguous. */
+  if (params.w > 1.5)
+    return front ? float4(0.0, 1.0, 0.0, 1.0) : float4(1.0, 0.0, 1.0, 1.0);
+
   float3 L = normalize(-lightDir.xyz);
   float3 V = normalize(cameraPos.xyz - i.worldPos);
 
-  /* Two-sided shading without SV_IsFrontFace: flip the normal when it faces away
-     from the eye, which is what the system value would have told us. */
+  /* Two-sided lighting driven by SV_IsFrontFace, the way real content does it.
+     This used to trip an assertion in the DXBC signature reader, so it doubles
+     as a regression test for that fix. */
   float3 N = normalize(i.normal);
-  if (dot(N, V) < 0.0)
+  if (!front)
     N = -N;
 
   float3 H = normalize(L + V);
@@ -229,14 +253,14 @@ float4 ps_main(VSOut i) : SV_Target {
   /* Sphere is a warm red, the ground a cool grey. */
   float3 sphereAlbedo = float3(0.82, 0.34, 0.22);
   float3 groundAlbedo = float3(0.46, 0.49, 0.56);
-  float3 albedo = lerp(sphereAlbedo, groundAlbedo, saturate(i.material));
+  float3 albedo = lerp(sphereAlbedo, groundAlbedo, saturate(params.w));
 
   /* Grid lines on the ground, faded with distance through the fog term below. */
   float2 g = abs(frac(i.worldPos.xz * params.z) - 0.5);
   /* `line` is a keyword to the compiler behind D3DCompile, so the local is named
      gridline. */
   float gridline = 1.0 - saturate(min(g.x, g.y) * 26.0);
-  albedo *= 1.0 - 0.55 * gridline * saturate(i.material);
+  albedo *= 1.0 - 0.55 * gridline * saturate(params.w);
 
   float3 ambient = albedo * params.y;
   float3 diffuse = albedo * ndl * 0.95;
@@ -403,7 +427,9 @@ static void ProbeCapabilities(ID3D12Device *dev) {
 
 /* -------------------------------------------------------------- rendering */
 
-struct FrameCB {
+/* D3D12 requires a constant buffer view to start on a 256-byte boundary, so the
+   record itself is padded to that size instead of relying on sizeof. */
+struct alignas(256) FrameCB {
   float world[16];
   float viewproj[16];
   float lightDir[4];
@@ -486,14 +512,13 @@ static int RenderScene(ID3D12Device *dev) {
   D3D12_INPUT_ELEMENT_DESC il[] = {
       {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
       {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-      {"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
   };
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {};
   pso_desc.pRootSignature = root;
   pso_desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
   pso_desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
-  pso_desc.InputLayout = {il, 3};
+  pso_desc.InputLayout = {il, 2};
   pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
   pso_desc.NumRenderTargets = 1;
@@ -510,10 +535,22 @@ static int RenderScene(ID3D12Device *dev) {
 
   ID3D12PipelineState *pso = nullptr;
   hr = dev->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso));
-  vs->Release();
-  ps->Release();
   CHECK(SUCCEEDED(hr), "CreateGraphicsPipelineState hr=0x%08lx", (unsigned long)hr);
   if (FAILED(hr)) {
+    vs->Release();
+    ps->Release();
+    root->Release();
+    return g_checks_failed;
+  }
+
+  /* Same shaders, but now the rasterizer drops back-facing triangles. */
+  ID3D12PipelineState *pso_cull = nullptr;
+  pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+  hr = dev->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso_cull));
+  vs->Release();
+  ps->Release();
+  CHECK(SUCCEEDED(hr), "CreateGraphicsPipelineState(cull back) hr=0x%08lx", (unsigned long)hr);
+  if (FAILED(hr) || !pso_cull) {
     root->Release();
     return g_checks_failed;
   }
@@ -523,8 +560,20 @@ static int RenderScene(ID3D12Device *dev) {
   std::vector<uint16_t> indices;
   BuildSphere(1.0f, 64, 32, verts, indices);
   const UINT sphere_indices = (UINT)indices.size();
-  BuildGround(16.0f, verts, indices);
+  /* Extent 4 keeps every corner in front of the eye, so the winding is a real
+     screen-space winding rather than a clipped degenerate case. */
+  BuildGround(4.0f, /*clockwise=*/true, verts, indices);
   const UINT ground_indices = (UINT)indices.size() - sphere_indices;
+
+  /* Winding probes. Each pair holds one clockwise (front) and one
+     counter-clockwise (back) quad; the left pair is drawn with culling off and
+     the right pair with back-face culling on. */
+  const UINT probe_start = (UINT)indices.size();
+  BuildBillboard(-1.55f, 1.95f, 0.0f, 0.22f, /*clockwise=*/true, verts, indices);
+  BuildBillboard(-0.95f, 1.95f, 0.0f, 0.22f, /*clockwise=*/false, verts, indices);
+  BuildBillboard(0.95f, 1.95f, 0.0f, 0.22f, /*clockwise=*/true, verts, indices);
+  BuildBillboard(1.55f, 1.95f, 0.0f, 0.22f, /*clockwise=*/false, verts, indices);
+  const UINT probe_indices = 6; /* one quad per draw */
 
   const UINT vb_bytes = (UINT)(verts.size() * sizeof(Vtx));
   const UINT ib_bytes = (UINT)(indices.size() * sizeof(uint16_t));
@@ -560,7 +609,7 @@ static int RenderScene(ID3D12Device *dev) {
   /* ---- frame constants: two 256-byte slots ---- */
   ID3D12Resource *cb = nullptr;
   {
-    auto d = BufferDesc(512);
+    auto d = BufferDesc(sizeof(FrameCB) * 4);
     hr = dev->CreateCommittedResource(HeapPropsPtr(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE, &d,
                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb));
     CHECK(SUCCEEDED(hr), "create constant buffer hr=0x%08lx", (unsigned long)hr);
@@ -577,8 +626,8 @@ static int RenderScene(ID3D12Device *dev) {
   Mat4 viewproj = MatMul(proj, view);
 
   if (cb) {
-    FrameCB frames[2] = {};
-    for (int i = 0; i < 1; i++) {
+    FrameCB frames[4] = {};
+    for (int i = 0; i < 4; i++) {
       Mat4 world = MatIdentity();
       memcpy(frames[i].world, world.m, sizeof(world.m));
       memcpy(frames[i].viewproj, viewproj.m, sizeof(viewproj.m));
@@ -596,7 +645,7 @@ static int RenderScene(ID3D12Device *dev) {
       frames[i].params[0] = 48.0f;  /* specular power */
       frames[i].params[1] = 0.18f;  /* ambient */
       frames[i].params[2] = 0.5f;   /* grid scale */
-      frames[i].params[3] = 0.0f; /* unused now that material is a vertex attribute */
+      frames[i].params[3] = (float)i; /* 0 = sphere, 1 = ground, 2 = winding probe */
     }
     /* The sphere gets a small rotation so its highlight is not axis aligned. */
     Mat4 rot = MatIdentity();
@@ -611,6 +660,7 @@ static int RenderScene(ID3D12Device *dev) {
     void *p = nullptr;
     cb->Map(0, nullptr, &p);
     memcpy(p, frames, sizeof(frames));
+
     cb->Unmap(0, nullptr);
   }
 
@@ -663,7 +713,7 @@ static int RenderScene(ID3D12Device *dev) {
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsv_heap));
 
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 2;
+    hd.NumDescriptors = 4;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cbv_heap));
     CHECK(SUCCEEDED(hr), "create descriptor heaps hr=0x%08lx", (unsigned long)hr);
@@ -679,13 +729,14 @@ static int RenderScene(ID3D12Device *dev) {
   D3D12_GPU_DESCRIPTOR_HANDLE cbv_gpu = cbv_heap->GetGPUDescriptorHandleForHeapStart();
   {
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbd = {};
-    cbd.SizeInBytes = 256;
+    cbd.SizeInBytes = sizeof(FrameCB);
     cbd.BufferLocation = cb->GetGPUVirtualAddress();
-    dev->CreateConstantBufferView(&cbd, cbv_cpu);
-    D3D12_CPU_DESCRIPTOR_HANDLE second = cbv_cpu;
-    second.ptr += cbv_stride;
-    cbd.BufferLocation += 256;
-    dev->CreateConstantBufferView(&cbd, second);
+    for (int i = 0; i < 4; i++) {
+      D3D12_CPU_DESCRIPTOR_HANDLE slot = cbv_cpu;
+      slot.ptr += (SIZE_T)i * cbv_stride;
+      cbd.BufferLocation = cb->GetGPUVirtualAddress() + (UINT64)i * sizeof(FrameCB);
+      dev->CreateConstantBufferView(&cbd, slot);
+    }
   }
 
   /* ---- record ---- */
@@ -739,12 +790,35 @@ static int RenderScene(ID3D12Device *dev) {
     list->IASetIndexBuffer(&ibv);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    /* Both draws share one constant buffer; the material comes from the vertex
-       data, so this also proves that two draws with different index ranges into
-       one buffer work back to back. */
+    /* Two constant records in one buffer, each bound through its own descriptor
+       slot. The ground shades differently from the sphere, so a correct frame
+       proves the rebuilt descriptor table actually reached the shader. */
     list->SetGraphicsRootDescriptorTable(0, cbv_gpu);
     list->DrawIndexedInstanced(sphere_indices, 1, 0, 0, 0);
+    D3D12_GPU_DESCRIPTOR_HANDLE slot_gpu = cbv_gpu;
+    slot_gpu.ptr += cbv_stride;
+    list->SetGraphicsRootDescriptorTable(0, slot_gpu);
     list->DrawIndexedInstanced(ground_indices, 1, sphere_indices, 0, 0);
+
+    /* Left pair: culling off, so both the clockwise and counter-clockwise quad
+       reach the shader and SV_IsFrontFace separates them. */
+    for (int i = 0; i < 2; i++) {
+      D3D12_GPU_DESCRIPTOR_HANDLE probe = cbv_gpu;
+      probe.ptr += (SIZE_T)(2 + i) * cbv_stride;
+      list->SetGraphicsRootDescriptorTable(0, probe);
+      list->DrawIndexedInstanced(probe_indices, 1, probe_start + i * probe_indices, 0, 0);
+    }
+
+    /* Right pair: back-face culling on. The clockwise quad must survive and the
+       counter-clockwise one must vanish, which is what D3D's default front-face
+       rule requires. */
+    list->SetPipelineState(pso_cull);
+    for (int i = 0; i < 2; i++) {
+      D3D12_GPU_DESCRIPTOR_HANDLE probe = cbv_gpu;
+      probe.ptr += (SIZE_T)(2 + i) * cbv_stride;
+      list->SetGraphicsRootDescriptorTable(0, probe);
+      list->DrawIndexedInstanced(probe_indices, 1, probe_start + (2 + i) * probe_indices, 0, 0);
+    }
 
     Transition(list, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
@@ -785,6 +859,7 @@ static int RenderScene(ID3D12Device *dev) {
       unsigned long long covered = 0;
       double luma_sum = 0.0, left_sum = 0.0, right_sum = 0.0;
       unsigned long long left_n = 0, right_n = 0;
+      unsigned long long probe_front[2] = {0, 0}, probe_back[2] = {0, 0};
       double max_luma = 0.0, min_luma = 1e9;
 
       for (UINT y = 0; y < S; y++) {
@@ -796,6 +871,13 @@ static int RenderScene(ID3D12Device *dev) {
           float dr = r - clear_rgba[0], dg = g - clear_rgba[1], db = b - clear_rgba[2];
           if (dr * dr + dg * dg + db * db > 4e-4f)
             covered++;
+
+          /* Winding probes are painted pure green (front) or pure magenta (back). */
+          const int half = x < S / 2 ? 0 : 1;
+          if (g > 0.55f && r < 0.35f && b < 0.35f)
+            probe_front[half]++;
+          else if (r > 0.55f && b > 0.55f && g < 0.35f)
+            probe_back[half]++;
 
           luma_sum += l;
           if (l > max_luma)
@@ -822,18 +904,33 @@ static int RenderScene(ID3D12Device *dev) {
       const double right_avg = right_n ? right_sum / (double)right_n : 0.0;
 
       printf("\n-- render stats --------------------------------------------------\n");
-      printf("  draw calls                : 2 (sphere %u tris, ground %u tris)\n", sphere_indices / 3,
-             ground_indices / 3);
+      printf("  draw calls                : 6 (sphere %u tris, ground %u tris, 4 winding probes)\n",
+             sphere_indices / 3, ground_indices / 3);
       printf("  coverage (non-background): %.1f%%\n", coverage * 100.0);
       printf("  mean luma                 : %.4f\n", mean_luma);
       printf("  min / max luma            : %.4f / %.4f\n", min_luma, max_luma);
       printf("  sphere band left / right  : %.4f / %.4f\n", left_avg, right_avg);
+      printf("  winding probes (cull off) : front %llu px, back %llu px\n", probe_front[0],
+             probe_back[0]);
+      printf("  winding probes (cull back): front %llu px, back %llu px\n", probe_front[1],
+             probe_back[1]);
       printf("-----------------------------------------------------------------\n\n");
 
       CHECK(coverage > 0.15, "geometry covered the frame (%.1f%%)", coverage * 100.0);
       CHECK(max_luma > 0.90, "a specular highlight exists (max luma %.3f)", max_luma);
       CHECK(left_avg > right_avg + 0.02, "the light comes from the left (%.3f vs %.3f)", left_avg, right_avg);
       CHECK(mean_luma > 0.04 && mean_luma < 0.75, "the frame is neither black nor blown out (%.4f)", mean_luma);
+
+      /* SV_IsFrontFace must separate the two windings when nothing is culled. */
+      CHECK(probe_front[0] > 40, "SV_IsFrontFace reports the clockwise quad as front (%llu px)",
+            probe_front[0]);
+      CHECK(probe_back[0] > 40, "SV_IsFrontFace reports the counter-clockwise quad as back (%llu px)",
+            probe_back[0]);
+      /* And back-face culling must drop exactly the back-facing one. */
+      CHECK(probe_front[1] > 40, "a front-facing triangle survives CULL_MODE_BACK (%llu px)",
+            probe_front[1]);
+      CHECK(probe_back[1] == 0, "a back-facing triangle is removed by CULL_MODE_BACK (%llu px)",
+            probe_back[1]);
 
       /* Write it out so a human can look at it. Gamma-corrected for viewing;
        * the stats above are on the linear values. */

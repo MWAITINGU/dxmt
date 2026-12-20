@@ -203,23 +203,28 @@ uv 渐变、以及 188 的灰：
 
 - **`D3DCompile` 失败路径会崩**：编译出错后紧跟 `libc++abi: Pure virtual function called!`，
   错误信息能打印出来但进程随后退出。
-- **独立 timestamp 采样偶发为 0（未定位）**。`EndQuery(TIMESTAMP)` 在没有打开 pass 时会给这条采样单独开一个
-  一次性 blit pass，并把采样钉在这个 encoder 的**结束边界**上（Apple 只支持 encoder 边界采样）。
-  症状：这一对采样里有时整对读回 0，约 3 次运行出现 1 次。本轮做了四组对照，每组连跑 6 次：
+- **独立 timestamp 采样会随机为 0（已定位到"空 encoder"，未修）**。`EndQuery(TIMESTAMP)` 在没有打开 pass 时
+  必须自己开一个"只挂边界采样"的一次性 pass，因为 Apple 只支持 encoder 边界采样。旧结论是"约 1/3 概率读 0"，
+  本轮把它拆成了三个可测变量，每组 8 次、单跑 `dx12_smoke timestamp`：
 
-  | 变体 | 采样非 0 的运行数 |
+  | 承载 pass | 非 0 的运行数 |
   |---|---|
-  | 基线（空 blit pass + 结束边界） | 4 / 6 |
-  | 在 pass 里加一条 4 字节 `fillBuffer` | 1 / 6 |
-  | 在 pass 里加一条 4 字节 buffer→buffer 拷贝 | 1 / 6 |
-  | 采样改钉在 encoder **起始**边界 | 2 / 6 |
-  | 采样缓冲存储模式 shared → private | 3 / 6 |
+  | 一次性 blit（原实现） | 3 / 8 |
+  | 一次性 compute | 3 / 8 |
+  | 不开 pass，采样留给下一个真实 pass | 0 / 8 |
 
-  也就是说：往这个 pass 里塞任何真实命令都只会更糟，存储模式和边界选择都不是原因。真正的分界点目前指向
-  "只承载边界采样的空 encoder"，但还缺少从 Metal 侧观察的手段（需要在 command buffer 完成后用
-  `MTLCounterSampleBuffer.resolveCounterRange` 在 CPU 侧再读一遍对比，而 `ResolveQueryData` 发生在录制期，
-  拿不到完成后的值）。**已知影响**：只有孤立时间戳（没有任何渲染/计算 pass 伴随）会踩到，正常游戏的
-  逐 pass 时间戳走的是 Render/Compute 的 pass 边界，本次实测都正确。
+  所以**承载类型不是变量**：blit 和 compute 打平，不开 pass 必为 0。失败时两条采样同时为 0（同一 command
+  buffer 内全丢），成功的运行里两条都正常递增。结合设备能力（`AtStageBoundary` 是 YES，`AtBlitBoundary` /
+  `AtDispatchBoundary` 都是 NO）可以推断：M4 上"空 encoder 的边界采样"整体不可靠，而唯一被支持的点是渲染
+  pass 的 stage boundary。下一个候选载体是 **1×1 单附件渲染 pass**（clear 一次即可），代价是设备要长期持有
+  一张 1×1 纹理，本轮没做。
+
+  之前的四组旧实验（往 pass 里塞 fill/copy 更糟、shared/private 存储模式无差别、采样钉在起始边界无改善）
+  结论不变，且与此一致：都是同一个"空 encoder"问题的不同侧面。**已知影响**：只有孤立时间戳（列表里没有
+  任何渲染/计算 pass 伴随）会踩到；正常游戏的逐 pass 时间戳走 Render/Compute 的 pass 边界，实测正确。
+
+  两个调试用的开关随这次改动一起进来：`DXMT_D3D12_COUNTER_CARRIER=blit|compute|none` 选承载 pass
+  （默认 blit），`dx12_smoke.exe <子串>` 只跑名字匹配的用例，便于单点反复测。
 
 ## M4 实测到的那条硬边界
 
@@ -268,6 +273,7 @@ uv 渐变、以及 188 的灰：
 
 ```
 wine dx12_render.exe
+wine dx12_smoke.exe timestamp      # 只跑名字里带 timestamp 的用例
 ```
 
 `dx12_render` 的第一项检查就是 `D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, ...)`：
@@ -393,6 +399,7 @@ meson compile -C build
 | 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
 | 2026-12-20 | 着色器翻译缓存（`%LOCALAPPDATA%\dxmt\shader-cache`，键覆盖整条参数链，CRC32 + 版本校验，原子写入）；`GetCachedBlob` 返回内容键、`CachedPSO` 回放链路打通；`MTLBinaryArchive` 改为默认开启 |
 | 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC2/6H/7 字节往返、MRT、深度测试、sRGB 渲染目标（60 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
+| 2026-12-20 | 时间戳偶发为 0 定位到"空 encoder 边界采样"：blit 3/8、compute 3/8、不开 pass 0/8（各 8 次单跑），承载类型不是变量；新增 `DXMT_D3D12_COUNTER_CARRIER` 与 `dx12_smoke <子串>` 过滤 |
 | 2026-12-20 | PSO 归档实盘修复：Win32 路径转 Unix 再交 Metal（原来写进了 `<cache>/C:\...` 这种目录，归档永不落盘）；去掉自管的 `.tmp`+改名（会跟 Metal 内部搬运撞车并崩驱动），改直接写目标路径 + 写失败重试；新增 `DXMT_D3D12_PSO_CACHE_FLUSH`。实机：首跑写出 38,128 B，次跑 `opened existing archive`，渲染测试 0 失败 |
 
 ## 结论

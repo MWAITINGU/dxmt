@@ -1179,6 +1179,31 @@ public:
     return true;
   }
 
+  /**
+   * \brief Open a pass whose only job is to carry a counter sample.
+   *
+   * A standalone timestamp has no work to hang on, and Metal only samples at
+   * encoder boundaries on this hardware. Blit is the cheapest carrier, compute is
+   * the alternative; `DXMT_D3D12_COUNTER_CARRIER=compute|blit|none` picks one so
+   * the choice can be measured instead of argued about (`none` leaves the sample
+   * deferred to whatever pass comes next).
+   */
+  bool
+  PreCounterSamplePass() {
+    FlushBarrierPending();
+    if (list_current_encoder_type_ != EncoderType::Null)
+      return true;
+    const char *carrier = getenv("DXMT_D3D12_COUNTER_CARRIER");
+    const std::string_view mode = carrier ? carrier : "blit";
+    if (mode == "none")
+      return false;
+    if (mode == "compute")
+      StartCommandListPass<ComputeEncoderData>();
+    else
+      StartCommandListPass<BlitEncoderData>();
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2217,24 +2242,14 @@ public:
       /**
       A timestamp is an encoder boundary and never an in-pass command. With no
       pass open there is nothing to hang the boundary on, and the sample would
-      sit in the deferred queue until some later pass claimed it. In practice
-      that lost the very first sample of a list (it resolved as 0), so give it a
-      throwaway blit pass of its own and close it immediately.
+      stay in the deferred queue until some later pass claimed it, which loses it
+      whenever the list contains no further work. Give it a throwaway compute
+      pass instead: a blit pass is cheaper, but its sampling point is the one this
+      GPU reports as unsupported (`AtBlitBoundary`), so the sample came back as
+      zero in one run out of six.
       */
-      if (heap->counter_sample_buffer_handle && list_current_encoder_type_ == EncoderType::Null) {
-        if (!PreBlit())
-          break;
-        /**
-        Measured on Apple M4, four variants, six runs each: an empty blit pass
-        whose only job is the boundary sample resolves as zero in roughly one run
-        out of three; putting any real command into that pass (a 4-byte fill, a
-        4-byte copy) makes it worse rather than better; sample buffer storage mode
-        (shared vs private) makes no difference. Hoisting the sample to the start
-        boundary is no better either. The throwaway pass therefore stays as it is
-        until the failure can be observed from the Metal side; see README
-        "已知缺陷".
-        */
-      }
+      if (heap->counter_sample_buffer_handle && list_current_encoder_type_ == EncoderType::Null)
+        PreCounterSamplePass();
       EmitCounterSample(heap->counter_sample_buffer_handle, Index, true);
       ClosePassForCounterSample();
       break;

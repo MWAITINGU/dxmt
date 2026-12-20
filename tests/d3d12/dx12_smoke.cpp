@@ -943,7 +943,10 @@ struct CaseEntry {
   Res (*fn)(ID3D12Device *);
 };
 
-int main() {
+int main(int argc, char **argv) {
+  /* Optional case filter: `dx12_smoke timestamp` runs just that case, which makes
+     it possible to repeat one flaky case without paying for the whole suite. */
+  const char *filter = argc > 1 ? argv[1] : nullptr;
   printf("dxmt d3d12 smoke test\n");
 
   ID3D12Device *dev = nullptr;
@@ -969,6 +972,8 @@ int main() {
 
   int pass = 0, fail = 0, skip = 0;
   for (const CaseEntry &c : cases) {
+    if (filter && !strstr(c.name, filter))
+      continue;
     printf("[ RUN  ] %s\n", c.name);
     Res r = c.fn(dev);
     switch (r) {

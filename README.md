@@ -303,6 +303,36 @@ padding 不会让同一个 shader 产生两个条目。`strip_topology` 这类"�
 
 两个缓存的分工：翻译缓存让**换机器后的第一次**也快，归档让**同一台机器的第二次**快。
 
+### PSO 归档的两个坑（2026-12-20 修复，实机验证）
+
+**坑一：归档从来没落过盘。** 默认开启后日志里一直只有一行
+`created a new archive for C:\users\...\d3d12-pso-archive.bin`，但那个文件从未出现；打开时还会报
+`Invalid URL`。根因是路径：交给 Metal 的是 Win32 拼法 `C:\...`，而 winemetal 的路径解析只认 `/` 开头的
+Unix 绝对路径，其余一律当成"相对名字"拼到 `_CS_DARWIN_USER_CACHE_DIR` 下面——于是归档写进了
+`<cache dir>/C:\users\caishengming\AppData\Local\dxmt\` 这么个名字里带反斜杠的目录，而你去看的路径
+永远是空的。修复是 `env::getUnixPath()`（走 `wine_get_unix_file_name`）先转成 Unix 路径再交给 Metal；
+拿不到 Unix 路径时退回一个裸文件名，让 Metal 自己放进它的缓存目录。
+
+**坑二：自己写 `.tmp` + `MoveFileEx` 会把驱动写崩。** 为了抗"进程被杀留下半个归档"，最初的做法是先
+序列化到 `<目标>.N.tmp` 再原子改名。实测第二次 flush 就失败：Metal 报
+`文件 "d3d12-pso-archive.bin.1.tmp" 不存在`（它内部把 `.1.tmp` 往 `.0.tmp` 上搬），随后进程以
+`Unhandled exception 0x80000005` 退出。结论是 `MTLBinaryArchive serializeToURL` 自己在目标 URL 周围
+做文件搬运，外面再包一层临时名字等于跟它抢同一批文件。现在直接序列化到目标路径：半个归档无害，因为
+打开时 Metal 会拒绝它、我们重建一个。
+
+**观测开关**：`DXMT_D3D12_PSO_CACHE_FLUSH=<n>` 把写盘阈值从默认 64 调低，用来在只建两三个 PSO 的自测里
+看到写盘动作。
+
+实机记录（`dx12_render.exe`，M4，阈值设 1）：
+
+| 运行 | 日志 | 磁盘 |
+|---|---|---|
+| 首次 | `created a new archive` → `wrote 1 pipelines` → `wrote 2 pipelines` | 生成 `d3d12-pso-archive.bin`，38,128 B |
+| 第二次 | `opened existing archive` | 沿用同一份，未增长 |
+
+两次都是 `RENDER TEST PASSED (0 failed checks)`。另外首次运行不再误报 "was rejected"——现在先看文件在不在，
+只有文件存在却打不开（GPU 或 OS 变了）才 WARN。
+
 ## 仍是桩，明确不支持
 
 DXR（`CreateStateObject` / `AddToStateObject` / `DispatchRays`）、mesh shader（`DispatchMesh`）、
@@ -363,6 +393,7 @@ meson compile -C build
 | 2026-12-20 | 本机实跑：渲染测试打通（矩阵约定 + 256 字节 CB 步长），`SV_IsFrontFace` 断言修复，绕序/背面剔除探针（新增 4 项断言），证伪"根描述符表偏移失效" |
 | 2026-12-20 | 着色器翻译缓存（`%LOCALAPPDATA%\dxmt\shader-cache`，键覆盖整条参数链，CRC32 + 版本校验，原子写入）；`GetCachedBlob` 返回内容键、`CachedPSO` 回放链路打通；`MTLBinaryArchive` 改为默认开启 |
 | 2026-12-20 | 纹理/采样器打通（12 项断言），新增 `dx12_caps2`：BC1/3/4/5 解码 + BC2/6H/7 字节往返、MRT、深度测试、sRGB 渲染目标（60 项断言全绿）；修 BC 足迹/拷贝偏移/子资源块对齐三处缺陷 |
+| 2026-12-20 | PSO 归档实盘修复：Win32 路径转 Unix 再交 Metal（原来写进了 `<cache>/C:\...` 这种目录，归档永不落盘）；去掉自管的 `.tmp`+改名（会跟 Metal 内部搬运撞车并崩驱动），改直接写目标路径 + 写失败重试；新增 `DXMT_D3D12_PSO_CACHE_FLUSH`。实机：首跑写出 38,128 B，次跑 `opened existing archive`，渲染测试 0 失败 |
 
 ## 结论
 

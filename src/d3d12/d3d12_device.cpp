@@ -37,6 +37,7 @@
 #include <thread>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
+#include "util_env.hpp"
 
 namespace dxmt {
 
@@ -366,7 +367,19 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   obj_handle_t pipeline_archive_lookup_[kPipelineArchiveLookupCapacity] = {
       NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE, NULL_OBJECT_HANDLE};
   uint8_t pipeline_archive_lookup_count_ = 0;
+  /**
+  Two spellings of the same file: the Win32 one is what a user sets and what the
+  log should show, the Unix one is the only thing Metal can open. `MTLBinaryArchive`
+  resolves a relative name against the per-user cache directory, so a bare
+  `C:\...` path silently became `<cache dir>/C:\users\...` and the archive never
+  existed where we looked for it.
+  */
   std::string pipeline_archive_path_;
+  std::string pipeline_archive_unix_path_;
+  /* Lowered by `DXMT_D3D12_PSO_CACHE_FLUSH` so a two-PSO test can observe a write;
+     a large library keeps the default and pays for one serialize per 64 pipelines. */
+  uint32_t pipeline_archive_flush_threshold_ = kPipelineArchiveFlushThreshold;
+  uint32_t pipeline_archive_write_failures_ = 0;
   uint64_t pipeline_archive_total_ = 0;
   uint32_t pipeline_archive_pending_ = 0;
   bool pipeline_archive_dirty_ = false;
@@ -2709,7 +2722,7 @@ public:
       return;
     pipeline_archive_dirty_ = true;
     pipeline_archive_total_++;
-    if (++pipeline_archive_pending_ < kPipelineArchiveFlushThreshold)
+    if (++pipeline_archive_pending_ < pipeline_archive_flush_threshold_)
       return;
     pipeline_archive_pending_ = 0;
     FlushPipelineArchive();
@@ -2717,16 +2730,29 @@ public:
 
   void
   FlushPipelineArchive() override {
-    if (!pipeline_archive_ || pipeline_archive_path_.empty() || pipeline_archive_broken_ || !pipeline_archive_dirty_)
+    if (!pipeline_archive_ || pipeline_archive_unix_path_.empty() || pipeline_archive_broken_ ||
+        !pipeline_archive_dirty_)
       return;
+    /**
+    Serialized straight to the target. An earlier version wrote a temporary file
+    and renamed it into place, which crashed the Metal driver: `MTLBinaryArchive`
+    does its own file juggling around the target URL, so a second serialize to a
+    sibling URL was observed to fail with "file does not exist" and then take the
+    process down. A half-written archive is harmless instead: Metal rejects it at
+    open time and the next run starts a fresh one.
+    */
     WMT::Reference<WMT::Error> err;
-    pipeline_archive_.serialize(pipeline_archive_path_.c_str(), err);
+    pipeline_archive_.serialize(pipeline_archive_unix_path_.c_str(), err);
     if (err) {
-      WARN("D3D12 PSO archive: writing ", pipeline_archive_path_, " failed: ", err.description().getUTF8String(),
-           "; the cache is disabled for this session");
-      pipeline_archive_broken_ = true;
+      WARN("D3D12 PSO archive: writing ", pipeline_archive_path_,
+           " failed: ", err.description().getUTF8String(), "; retrying on the next flush");
+      if (++pipeline_archive_write_failures_ >= 3) {
+        WARN("D3D12 PSO archive: giving up on ", pipeline_archive_path_, " for this session");
+        pipeline_archive_broken_ = true;
+      }
       return;
     }
+    pipeline_archive_write_failures_ = 0;
     pipeline_archive_dirty_ = false;
     DEBUG("D3D12 PSO archive: wrote ", pipeline_archive_total_, " pipelines to ", pipeline_archive_path_);
   }
@@ -2756,14 +2782,39 @@ public:
     }
     const char *path = path_storage.c_str();
 
+    /**
+    Metal sees a Unix path. `wine_get_unix_file_name` is the only way to get one
+    from the Win32 spelling the caller configured; if it is unavailable (a Wine
+    build without the export) fall back to a bare name, which Metal resolves
+    inside the per-user cache directory - same locality, just not where a user
+    would look for it.
+    */
+    std::string unix_path = env::getUnixPath(path_storage);
+    const bool absolute = !unix_path.empty() && unix_path[0] == '/';
+    if (!absolute) {
+      DEBUG("D3D12 PSO archive: no Unix path for ", path_storage,
+            " (wine_get_unix_file_name unavailable), keeping the archive inside Metal's cache directory");
+      unix_path = "dxmt-d3d12-pso-archive.bin";
+    }
+
+    /* Only claim "the archive was rejected" when there was an archive to reject;
+       on a first run the file simply does not exist yet. */
+    const bool existed = absolute && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+
     WMT::Reference<WMT::Error> err;
-    pipeline_archive_ = GetMTLDevice().newBinaryArchive(path, err);
-    if (pipeline_archive_) {
-      DEBUG("D3D12 PSO archive: opened existing archive ", path);
-    } else {
-      if (err)
-        WARN("D3D12 PSO archive: ", path, " was rejected (", err.description().getUTF8String(),
-             "), which is what a GPU or OS change looks like; starting a fresh archive");
+    if (existed) {
+      pipeline_archive_ = GetMTLDevice().newBinaryArchive(unix_path.c_str(), err);
+      if (pipeline_archive_)
+        DEBUG("D3D12 PSO archive: opened existing archive ", path);
+    }
+    if (!pipeline_archive_) {
+      if (existed) {
+        if (err)
+          WARN("D3D12 PSO archive: ", path, " was rejected (", err.description().getUTF8String(),
+               "), which is what a GPU or OS change looks like; starting a fresh archive");
+        else
+          WARN("D3D12 PSO archive: ", path, " was rejected; starting a fresh archive");
+      }
       WMT::Reference<WMT::Error> create_err;
       pipeline_archive_ = GetMTLDevice().newBinaryArchive(nullptr, create_err);
       if (!pipeline_archive_) {
@@ -2775,6 +2826,12 @@ public:
     }
 
     pipeline_archive_path_ = path;
+    pipeline_archive_unix_path_ = unix_path;
+    if (const char *flush = getenv("DXMT_D3D12_PSO_CACHE_FLUSH"); flush && *flush) {
+      long value = strtol(flush, nullptr, 10);
+      if (value > 0)
+        pipeline_archive_flush_threshold_ = static_cast<uint32_t>(value);
+    }
     BuildPipelineArchiveLookup();
   }
 };
